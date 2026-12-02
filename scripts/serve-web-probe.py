@@ -39,6 +39,9 @@ LOGIN_WINDOW_SECONDS = 15 * 60
 LOGIN_MAX_FAILURES_PER_USER = 5
 LOGIN_MAX_FAILURES_PER_IP = 20
 MAX_OUTPUT = 8192
+# Un artículo con transacciones pero sin movimientos en este plazo se considera
+# "sin movimiento reciente" en el reporte de candidatos a bloqueo.
+STALE_MOVEMENT_DAYS = 730
 TRANSACTION_QUERY_TIMEOUT_MS = 5 * 60 * 1000
 IDENTIFIER = re.compile(r"^[A-Za-z][A-Za-z0-9_$#]{0,29}$")
 EXPORT_RE = re.compile(
@@ -177,7 +180,7 @@ def init_review_db():
             db.execute("ALTER TABLE comparison_runs ADD COLUMN deleted_at TEXT")
         if "auto_same_threshold" not in run_columns:
             db.execute("ALTER TABLE comparison_runs ADD COLUMN auto_same_threshold INTEGER NOT NULL DEFAULT 94")
-        for column in ("transactions_checked_at", "transactions_checked_by"):
+        for column in ("transactions_checked_at", "transactions_checked_by", "transactions_scope"):
             if column not in run_columns:
                 db.execute(f"ALTER TABLE comparison_runs ADD COLUMN {column} TEXT")
         db.execute("""CREATE TABLE IF NOT EXISTS item_transaction_counts (
@@ -506,14 +509,167 @@ def snapshot_item_transactions(run_id, tipo, credentials, username):
                 key = item_pk_tuple({"TIPO": tipo, "SBS_SCC_CODIGO": scc, "SBS_CODIGO": sbs, "CODIGO": codigo})
                 counts[key] = (int(total), last.strftime("%Y-%m-%d") if last else None)
     now = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
-    rows = [(run_id, json.dumps(key, ensure_ascii=False), *counts[key]) for key in sorted(run_keys) if key in counts]
+    # Se guardan todos los artículos del TIPO, no solo los de la corrida: el
+    # reporte de candidatos a bloqueo cubre el catálogo completo.
+    rows = [(run_id, json.dumps(key, ensure_ascii=False), *counts[key]) for key in sorted(counts)]
     with sqlite3.connect(ITEM_REVIEW_DB) as db:
         db.execute("DELETE FROM item_transaction_counts WHERE run_id=?", (run_id,))
         db.executemany("INSERT INTO item_transaction_counts (run_id,item_key,trn_count,last_date) VALUES (?,?,?,?)", rows)
-        db.execute("UPDATE comparison_runs SET transactions_checked_at=?,transactions_checked_by=? WHERE id=?", (now, username, run_id))
+        db.execute("UPDATE comparison_runs SET transactions_checked_at=?,transactions_checked_by=?,transactions_scope='tipo' WHERE id=?", (now, username, run_id))
         db.execute("INSERT INTO comparison_run_audit (run_id,action,modified_by,modified_at) VALUES (?,?,?,?)",
                    (run_id, "transactions_snapshot", username, now))
-    return {"checked_at": now, "checked_by": username, "items_total": len(run_keys), "items_with_transactions": len(rows)}
+    return {"checked_at": now, "checked_by": username, "items_total": len(run_keys),
+            "items_with_transactions": sum(1 for key in run_keys if key in counts)}
+
+
+def item_review_status(run_id, run):
+    """Clave de artículo -> situación en la revisión por grupos de la corrida."""
+    groups = build_comparison_groups(run_id, run["results"], run.get("auto_same_threshold", 94))
+    attach_group_decisions(run_id, groups)
+    status = {}
+    for group in groups:
+        for member in group["members"]:
+            status[item_pk_tuple(member["pk"])] = {"group": group["id"], "decision": "Pendiente de revisar"}
+        for subgroup in group.get("subgroups", []):
+            canonical = item_pk_tuple(subgroup["canonical_pk"]) if subgroup.get("canonical_pk") else None
+            for pk in json.loads(subgroup["members_json"]):
+                key = item_pk_tuple(pk)
+                status[key]["decision"] = ("Maestro de su subgrupo" if key == canonical else
+                                           "Se empatará con su maestro" if canonical else "Subgrupo confirmado sin maestro")
+        for skipped in group.get("skipped_members", []):
+            status[item_pk_tuple(skipped["pk"])]["decision"] = "Marcado como no empatable"
+    return status
+
+
+BLOCKING_SHEETS = (
+    ("Ambas condiciones", "Sin transacciones y con precio o costo en 0: los candidatos más claros a bloqueo.", "both"),
+    ("Sin transacciones", "Artículos sin ninguna transacción registrada.", "no_trn"),
+    ("Valor cero", "Precio de venta o costo promedio en 0 (o vacío). Puede ser legítimo: revisar antes de bloquear.", "zero"),
+    ("Sin movimiento reciente", "Tienen transacciones, pero la última es de hace más de {years} años.", "stale"),
+    ("Inconsistentes", "Sin transacciones pero con stock: hay un error de datos que investigar antes de bloquear.", "inconsistent"),
+)
+BLOCKING_HEADERS = [*ITEM_PRIMARY_KEY_FIELDS, "DESCRIPCION", "UNIDAD", "ESTADO", "STOCK1", "STOCK2",
+                    "PRECIO_DE_VENTA", "COSTO_PROMEDIO", "FECHA_CREACION", "TRANSACCIONES", "ULTIMA_TRANSACCION",
+                    "EN_GRUPO_SIMILARES", "ID_GRUPO", "SITUACION_EN_REVISION", "SUGERENCIA"]
+
+
+def blocking_suggestion(flags, review):
+    decision = (review or {}).get("decision", "")
+    if decision == "Maestro de su subgrupo":
+        return "No bloquear: es el maestro elegido en su grupo"
+    if decision == "Se empatará con su maestro":
+        return "Se empatará con su maestro; después se puede bloquear"
+    if flags["inconsistent"]:
+        return "No bloquear todavía: tiene stock sin transacciones"
+    if review and decision in ("Pendiente de revisar", "Subgrupo confirmado sin maestro"):
+        return "Revisar primero en su grupo de similares"
+    if flags["both"]:
+        return "Candidato fuerte a bloqueo"
+    if flags["no_trn"]:
+        return "Candidato a bloqueo"
+    if flags["stale"]:
+        return "Posible artículo descontinuado"
+    return "Revisar precio y costo"
+
+
+def blocking_report_workbook(run_id, credentials):
+    """Excel de artículos del TIPO candidatos a bloqueo. Lee SIS.ITEMS en el
+    momento y usa la foto de transacciones guardada; no modifica Oracle."""
+    from datetime import date, datetime, timedelta
+    from openpyxl import Workbook
+    from openpyxl.styles import Alignment, Font, PatternFill
+
+    run = load_comparison_run(run_id)
+    if run is None or run.get("state") != "completed":
+        return None, "La corrida no está disponible."
+    with sqlite3.connect(ITEM_REVIEW_DB) as db:
+        scope = db.execute("SELECT transactions_scope FROM comparison_runs WHERE id=?", (run_id,)).fetchone()
+    checked_at, checked_by, counts = load_item_transactions(run_id)
+    if not checked_at or not scope or scope[0] != "tipo":
+        return None, "Primero pulsa «Consultar transacciones»: el reporte necesita la foto de transacciones de todo el tipo."
+    tipo = run["tipo"]
+    with oracle_connection(credentials) as connection:
+        with connection.cursor() as cursor:
+            cursor.arraysize = 5000
+            cursor.execute(
+                "SELECT TIPO, SBS_SCC_CODIGO, SBS_CODIGO, CODIGO, DESCRIPCION, UNIDAD, ESTADO, STOCK1, STOCK2, "
+                "PRECIO_DE_VENTA, COSTO_PROMEDIO, FECHA_CREACION FROM SIS.ITEMS WHERE TIPO = :tipo "
+                "ORDER BY SBS_SCC_CODIGO, SBS_CODIGO, CODIGO",
+                tipo=tipo,
+            )
+            columns = [column[0] for column in cursor.description]
+            items = [dict(zip(columns, row)) for row in cursor]
+    review = item_review_status(run_id, run)
+    reference = datetime.strptime(checked_at[:10], "%Y-%m-%d").date()
+    stale_limit = reference - timedelta(days=STALE_MOVEMENT_DAYS)
+    rows_by_sheet = {key: [] for _title, _note, key in BLOCKING_SHEETS}
+    for item in items:
+        key = item_pk_tuple(item)
+        movement = counts.get(key, {"count": 0, "last": None})
+        no_trn = movement["count"] == 0
+        zero = not (item.get("PRECIO_DE_VENTA") or 0) or not (item.get("COSTO_PROMEDIO") or 0)
+        stock = (item.get("STOCK1") or 0) + (item.get("STOCK2") or 0)
+        last = date.fromisoformat(movement["last"]) if movement["last"] else None
+        flags = {"both": no_trn and zero, "no_trn": no_trn, "zero": zero,
+                 "stale": not no_trn and last is not None and last < stale_limit,
+                 "inconsistent": no_trn and stock > 0}
+        if not any(flags.values()):
+            continue
+        in_review = review.get(key)
+        created = item.get("FECHA_CREACION")
+        values = [*(item.get(field) for field in ITEM_PRIMARY_KEY_FIELDS), item.get("DESCRIPCION"), item.get("UNIDAD"),
+                  item.get("ESTADO"), item.get("STOCK1"), item.get("STOCK2"), item.get("PRECIO_DE_VENTA"),
+                  item.get("COSTO_PROMEDIO"), created.date() if isinstance(created, datetime) else created,
+                  movement["count"], last, "SI" if in_review else "NO", (in_review or {}).get("group"),
+                  (in_review or {}).get("decision"), blocking_suggestion(flags, in_review)]
+        for sheet_key, flagged in flags.items():
+            if flagged:
+                rows_by_sheet[sheet_key].append(values)
+
+    workbook = Workbook()
+    summary = workbook.active
+    summary.title = "Resumen"
+    title_fill, header_fill = PatternFill("solid", fgColor="176B55"), PatternFill("solid", fgColor="1F4E78")
+    years = STALE_MOVEMENT_DAYS // 365
+    summary.append([f"CANDIDATOS A BLOQUEO · SIS.ITEMS TIPO {tipo}"])
+    summary["A1"].font = Font(bold=True, size=15, color="FFFFFF"); summary["A1"].fill = title_fill
+    summary.merge_cells("A1:C1")
+    summary.append(["Reporte de apoyo: no ejecuta cambios en Oracle. Un artículo puede aparecer en varias hojas."])
+    summary.append([f"Artículos del tipo leídos de SIS.ITEMS: {len(items)} · transacciones consultadas el {checked_at[:10]} por {checked_by}"])
+    summary.append([])
+    summary.append(["HOJA", "ARTICULOS", "CRITERIO"])
+    for cell in summary[5]:
+        cell.font = Font(bold=True, color="FFFFFF"); cell.fill = header_fill
+    for title, note, key in BLOCKING_SHEETS:
+        summary.append([title, len(rows_by_sheet[key]), note.format(years=years)])
+    for column, width in {"A": 26, "B": 12, "C": 100}.items():
+        summary.column_dimensions[column].width = width
+    text_headers = {*ITEM_PRIMARY_KEY_FIELDS, "DESCRIPCION", "UNIDAD", "ESTADO", "ID_GRUPO"}
+    widths = {"DESCRIPCION": 46, "SITUACION_EN_REVISION": 30, "SUGERENCIA": 46, "ID_GRUPO": 26}
+    for title, note, key in BLOCKING_SHEETS:
+        sheet = workbook.create_sheet(title)
+        sheet.append([note.format(years=years)])
+        sheet["A1"].font = Font(italic=True, color="365854")
+        sheet.append(BLOCKING_HEADERS)
+        for cell in sheet[2]:
+            cell.font = Font(bold=True, color="FFFFFF"); cell.fill = header_fill
+            cell.alignment = Alignment(wrap_text=True, vertical="center")
+        for values in rows_by_sheet[key]:
+            sheet.append(values)
+            for cell, header in zip(sheet[sheet.max_row], BLOCKING_HEADERS):
+                if header in text_headers and cell.value is not None:
+                    cell.value = str(cell.value)
+                    cell.number_format = "@"
+                if header in ("FECHA_CREACION", "ULTIMA_TRANSACCION") and cell.value is not None:
+                    cell.number_format = "DD/MM/YYYY"
+                force_text_cell(cell)
+        sheet.freeze_panes = "E3"
+        sheet.auto_filter.ref = f"A2:{excel_column(len(BLOCKING_HEADERS))}{max(2, sheet.max_row)}"
+        for index, header in enumerate(BLOCKING_HEADERS, 1):
+            sheet.column_dimensions[excel_column(index)].width = widths.get(header, max(11, min(20, len(header) + 3)))
+    stream = BytesIO()
+    workbook.save(stream)
+    return stream.getvalue(), None
 
 
 def load_item_transactions(run_id):
@@ -1188,7 +1344,7 @@ class Handler(BaseHTTPRequestHandler):
         if path.startswith("/api/"):
             comparison_get = (
                 path in ("/api/v1/session", "/api/v1/items/types", "/api/v1/items/compare/runs")
-                or re.fullmatch(r"/api/v1/items/compare/[0-9a-f]{32}(?:/groups|/merge-plan)?", path)
+                or re.fullmatch(r"/api/v1/items/compare/[0-9a-f]{32}(?:/groups|/merge-plan|/blocking-report)?", path)
             )
             if not comparison_get:
                 self.send_json(404, {"error": "Esta aplicación está habilitada solo para comparar descripciones."})
@@ -1225,6 +1381,28 @@ class Handler(BaseHTTPRequestHandler):
                 self.send_json(400, {"error": "El grupo solicitado no es válido."})
                 return
             self.items_compare_groups(groups_match.group(1), page, decision_filter, search, focus_group or None)
+            return
+        blocking_match = re.fullmatch(r"/api/v1/items/compare/([0-9a-f]{32})/blocking-report", path)
+        if blocking_match:
+            if request_context.username.casefold() != COMPARISON_RUNNER_USER:
+                self.send_json(403, {"error": "Solo la cuenta responsable puede descargar el reporte de candidatos a bloqueo."})
+                return
+            try:
+                contents, problem = blocking_report_workbook(blocking_match.group(1), request_context.credentials)
+            except oracledb.Error:
+                self.send_json(503, {"error": "No se pudo leer SIS.ITEMS con tu usuario Oracle."})
+                return
+            if contents is None:
+                self.send_json(409, {"error": problem})
+                return
+            self.send_response(200)
+            self.send_header("Content-Type", "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")
+            self.send_header("Content-Disposition", f"attachment; filename=SIS_ITEMS_CANDIDATOS_BLOQUEO_{blocking_match.group(1)}.xlsx")
+            self.send_header("Content-Length", str(len(contents)))
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("X-Content-Type-Options", "nosniff")
+            self.end_headers()
+            self.wfile.write(contents)
             return
         merge_plan_match = re.fullmatch(r"/api/v1/items/compare/([0-9a-f]{32})/merge-plan", path)
         if merge_plan_match:
@@ -1424,6 +1602,14 @@ class Handler(BaseHTTPRequestHandler):
             "group_skip": counts["skip"],
             "subgroup_total": sum(len(group.get("subgroups", [])) for group in visible),
             "search": search, "group_count_all": len(groups),
+            # Avance de toda la corrida, sin importar filtro ni búsqueda.
+            "progress": {
+                "groups_total": len(groups),
+                "groups_pending": sum(1 for group in groups if group.get("pending_keys")),
+                "items_pending": sum(len(group.get("pending_keys") or []) for group in groups),
+                "subgroups_without_master": sum(1 for group in groups for subgroup in group.get("subgroups", [])
+                                                if not subgroup.get("canonical_pk")),
+            },
             "transactions_checked_at": checked_at, "transactions_checked_by": checked_by,
         })
 
