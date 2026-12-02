@@ -2,6 +2,7 @@ const std = @import("std");
 const api = @import("odpi_api.zig").c;
 const models = @import("models");
 const Config = @import("config.zig").Config;
+const Filter = @import("config.zig").Filter;
 const sql = @import("sql.zig");
 
 const types = models.types;
@@ -13,6 +14,23 @@ pub const OracleDiagnostic = struct {
     code: ?i32 = null,
     /// Tipo numérico Oracle sin mapeo en el modelo compartido, si corresponde.
     unsupported_oracle_type: ?u32 = null,
+    /// Mensaje ODPI-C/Oracle (p. ej. "ORA-01017: ..."), truncado. No incluye
+    /// credenciales ni valores de filas.
+    message_buffer: [256]u8 = @splat(0),
+    message_len: usize = 0,
+
+    pub fn message(self: *const OracleDiagnostic) []const u8 {
+        return self.message_buffer[0..self.message_len];
+    }
+
+    fn fromErrorInfo(info: api.dpiErrorInfo) OracleDiagnostic {
+        var result = OracleDiagnostic{ .code = info.code };
+        if (info.message != null) {
+            result.message_len = @min(@as(usize, info.messageLength), result.message_buffer.len);
+            @memcpy(result.message_buffer[0..result.message_len], info.message[0..result.message_len]);
+        }
+        return result;
+    }
 };
 
 pub const OracleSource = struct {
@@ -23,6 +41,7 @@ pub const OracleSource = struct {
     columns: []const types.Column = &.{},
     fetch_array_size: u32,
     max_rows: ?u32,
+    filter: ?Filter,
     sequence: u64 = 0,
     closed: bool = false,
     diagnostic: OracleDiagnostic = .{},
@@ -32,6 +51,12 @@ pub const OracleSource = struct {
     sql_arena: std.heap.ArenaAllocator,
 
     pub fn connect(allocator: std.mem.Allocator, cfg: Config) (interfaces.ModelError || std.mem.Allocator.Error)!*OracleSource {
+        return connectWithDiagnostic(allocator, cfg, null);
+    }
+
+    /// Como `connect`; si falla con `error.Unavailable`, deja en `diagnostic`
+    /// el motivo que dio el cliente Oracle.
+    pub fn connectWithDiagnostic(allocator: std.mem.Allocator, cfg: Config, diagnostic: ?*OracleDiagnostic) (interfaces.ModelError || std.mem.Allocator.Error)!*OracleSource {
         cfg.validate() catch return error.InvalidArgument;
         const self = try allocator.create(OracleSource);
         self.* = .{
@@ -40,6 +65,7 @@ pub const OracleSource = struct {
             .connection = undefined,
             .fetch_array_size = cfg.fetch_array_size,
             .max_rows = cfg.max_rows,
+            .filter = cfg.filter,
             .batch_arena = std.heap.ArenaAllocator.init(allocator),
             .catalog_arena = std.heap.ArenaAllocator.init(allocator),
             .metadata_arena = std.heap.ArenaAllocator.init(allocator),
@@ -49,7 +75,11 @@ pub const OracleSource = struct {
         var context_params = std.mem.zeroes(api.dpiContextCreateParams);
         var client_lib_dir_z: ?[:0]u8 = null;
         if (cfg.oracle_client_lib_dir) |path| {
-            client_lib_dir_z = try allocator.dupeSentinel(u8, path, 0);
+            client_lib_dir_z = allocator.dupeSentinel(u8, path, 0) catch |err| {
+                self.deinitStorage();
+                allocator.destroy(self);
+                return err;
+            };
             context_params.oracleClientLibDir = client_lib_dir_z.?.ptr;
         }
         defer if (client_lib_dir_z) |path| allocator.free(path);
@@ -58,6 +88,7 @@ pub const OracleSource = struct {
         var context_error: api.dpiErrorInfo = undefined;
         const context_params_ptr: ?*api.dpiContextCreateParams = if (cfg.oracle_client_lib_dir != null) &context_params else null;
         if (api.dpiContext_createWithParams(api.DPI_MAJOR_VERSION, api.DPI_MINOR_VERSION, context_params_ptr, &context, &context_error) < 0) {
+            if (diagnostic) |out| out.* = OracleDiagnostic.fromErrorInfo(context_error);
             self.deinitStorage();
             allocator.destroy(self);
             return error.Unavailable;
@@ -90,6 +121,7 @@ pub const OracleSource = struct {
             &connection,
         ) < 0) {
             self.captureError();
+            if (diagnostic) |out| out.* = self.diagnostic;
             self.releaseContext();
             self.deinitStorage();
             allocator.destroy(self);
@@ -150,10 +182,15 @@ pub const OracleSource = struct {
         const arena = self.sql_arena.allocator();
         const schema = sql.quoteIdentifier(arena, table.schema) catch return error.InvalidArgument;
         const table_name = sql.quoteIdentifier(arena, table.table) catch return error.InvalidArgument;
+        const base_query = if (self.filter) |filter| blk: {
+            const column = sql.quoteIdentifier(arena, filter.column) catch return error.InvalidArgument;
+            const value = sql.quoteLiteral(arena, filter.value) catch return error.InvalidArgument;
+            break :blk std.fmt.allocPrint(arena, "SELECT * FROM {s}.{s} WHERE {s} = {s}", .{ schema, table_name, column, value }) catch return error.OutOfMemory;
+        } else std.fmt.allocPrint(arena, "SELECT * FROM {s}.{s}", .{ schema, table_name }) catch return error.OutOfMemory;
         const query = if (self.max_rows) |limit|
-            std.fmt.allocPrint(arena, "SELECT * FROM {s}.{s} WHERE ROWNUM <= {d}", .{ schema, table_name, limit }) catch return error.OutOfMemory
+            std.fmt.allocPrint(arena, "SELECT * FROM ({s}) WHERE ROWNUM <= {d}", .{ base_query, limit }) catch return error.OutOfMemory
         else
-            std.fmt.allocPrint(arena, "SELECT * FROM {s}.{s}", .{ schema, table_name }) catch return error.OutOfMemory;
+            base_query;
         const statement = try self.prepare(query);
         errdefer self.releaseStatement(statement);
         if (api.dpiStmt_setFetchArraySize(statement, self.fetch_array_size) < 0) return self.failSource();
@@ -175,12 +212,16 @@ pub const OracleSource = struct {
                 .precision = if (info.typeInfo.precision > 0) @intCast(info.typeInfo.precision) else null,
                 .scale = if (logical_type == .decimal) @as(i16, info.typeInfo.scale) else null,
                 .byte_length = if (info.typeInfo.clientSizeInBytes > 0) info.typeInfo.clientSizeInBytes else null,
+                .fractional_seconds = switch (logical_type) {
+                    .timestamp, .timestamp_with_timezone => info.typeInfo.fsPrecision,
+                    else => null,
+                },
             };
             if (api.dpiStmt_defineValue(
                 statement,
                 @intCast(index + 1),
                 info.typeInfo.oracleTypeNum,
-                nativeTypeFor(logical_type),
+                nativeTypeFor(info.typeInfo.oracleTypeNum, logical_type),
                 info.typeInfo.clientSizeInBytes,
                 1,
                 null,
@@ -217,7 +258,7 @@ pub const OracleSource = struct {
                 var native_type: api.dpiNativeTypeNum = 0;
                 var data: ?*api.dpiData = null;
                 if (api.dpiStmt_getQueryValue(statement, @intCast(column_index + 1), &native_type, &data) < 0) return self.failSource();
-                row_cells[column_index] = self.copyValue(arena, column.logical_type, data orelse return error.SourceFailure) catch |err| return err;
+                row_cells[column_index] = self.copyValue(arena, column.logical_type, native_type, data orelse return error.SourceFailure) catch |err| return err;
             }
             count += 1;
         }
@@ -295,13 +336,13 @@ pub const OracleSource = struct {
         return items[0..length];
     }
 
-    fn copyValue(self: *OracleSource, allocator: std.mem.Allocator, logical_type: types.LogicalType, data: *api.dpiData) interfaces.ModelError!types.Cell {
+    fn copyValue(self: *OracleSource, allocator: std.mem.Allocator, logical_type: types.LogicalType, native_type: api.dpiNativeTypeNum, data: *api.dpiData) interfaces.ModelError!types.Cell {
         _ = self;
         if (api.dpiData_getIsNull(data) != 0) return null;
         return switch (logical_type) {
             .boolean => .{ .boolean = api.dpiData_getBool(data) != 0 },
             .int64 => .{ .int64 = api.dpiData_getInt64(data) },
-            .float64 => .{ .float64 = api.dpiData_getDouble(data) },
+            .float64 => .{ .float64 = if (native_type == api.DPI_NATIVE_TYPE_FLOAT) api.dpiData_getFloat(data) else api.dpiData_getDouble(data) },
             .decimal, .utf8, .binary => blk: {
                 const slice = try getBytes(data);
                 const copied = allocator.dupe(u8, slice) catch return error.OutOfMemory;
@@ -345,7 +386,9 @@ pub const OracleSource = struct {
     fn captureError(self: *OracleSource) void {
         var info: api.dpiErrorInfo = undefined;
         api.dpiContext_getError(self.context, &info);
-        self.diagnostic.code = info.code;
+        const unsupported = self.diagnostic.unsupported_oracle_type;
+        self.diagnostic = OracleDiagnostic.fromErrorInfo(info);
+        self.diagnostic.unsupported_oracle_type = unsupported;
     }
 
     fn releaseStatement(self: *OracleSource, statement: *api.dpiStmt) void {
@@ -413,7 +456,9 @@ fn mapOracleType(oracle_type: api.dpiOracleTypeNum) ?types.LogicalType {
     };
 }
 
-fn nativeTypeFor(logical_type: types.LogicalType) api.dpiNativeTypeNum {
+fn nativeTypeFor(oracle_type: api.dpiOracleTypeNum, logical_type: types.LogicalType) api.dpiNativeTypeNum {
+    // ODPI-C solo acepta BINARY_FLOAT con el tipo nativo FLOAT.
+    if (oracle_type == api.DPI_ORACLE_TYPE_NATIVE_FLOAT) return api.DPI_NATIVE_TYPE_FLOAT;
     return switch (logical_type) {
         .decimal, .utf8, .binary => api.DPI_NATIVE_TYPE_BYTES,
         .boolean => api.DPI_NATIVE_TYPE_BOOLEAN,

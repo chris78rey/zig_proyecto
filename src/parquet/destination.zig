@@ -48,6 +48,11 @@ pub const ParquetDestination = struct {
         return .{ .context = self, .vtable = &vtable };
     }
 
+    /// Mensaje del último fallo del escritor; vacío si no hubo.
+    pub fn lastError(self: *const ParquetDestination) []const u8 {
+        return std.mem.sliceTo(&self.error_buffer, 0);
+    }
+
     pub fn deinit(self: *ParquetDestination) void {
         if (self.writer) |writer| {
             pq_writer_abort(writer);
@@ -76,8 +81,13 @@ pub const ParquetDestination = struct {
                     .timestamp => 7,
                     .timestamp_with_timezone => 8,
                 },
-                .nullable = @intFromBool(col.nullable),
-                .precision = col.precision orelse 0,
+                // Siempre opcional: Oracle puede devolver NULL en columnas que
+                // declara NOT NULL (restricciones NOVALIDATE, vistas).
+                .nullable = 1,
+                .precision = switch (col.logical_type) {
+                    .timestamp, .timestamp_with_timezone => col.fractional_seconds orelse 9,
+                    else => col.precision orelse 0,
+                },
                 .scale = col.scale orelse 0,
                 .name = col.name.ptr,
                 .name_len = col.name.len,
@@ -130,7 +140,6 @@ pub const ParquetDestination = struct {
                         },
                     }
                 } else {
-                    if (!self.columns[ci].nullable) return error.DestinationFailure;
                     cell.is_null = 1;
                 }
                 cells[ri * ncols + ci] = cell;
@@ -143,7 +152,8 @@ pub const ParquetDestination = struct {
     fn finish(self: *ParquetDestination, cancellation: interfaces.Cancellation) interfaces.ModelError!void {
         if (cancellation.isCancelled()) return error.Cancelled;
         const writer = self.writer orelse return error.DestinationFailure;
-        if (pq_writer_finish(writer, &self.rows_written, &self.bytes_written, &self.error_buffer, self.error_buffer.len) != 0) return error.DestinationFailure;
+        const status = pq_writer_finish(writer, &self.rows_written, &self.bytes_written, &self.error_buffer, self.error_buffer.len);
+        if (status != 0) return error.DestinationFailure;
         pq_writer_destroy(writer);
         self.writer = null;
     }

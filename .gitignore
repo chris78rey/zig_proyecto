@@ -5,6 +5,7 @@ zig-out/
 # Runtime data and local credentials
 logs/*
 output/*
+outputs/
 config/*.local.*
 .env
 .env.*

@@ -132,3 +132,113 @@ fn errorInfo(err: interfaces.ModelError) types.ErrorInfo {
     };
     return .{ .code = code, .message = message, .retryable = err == error.Unavailable };
 }
+
+/// Fuente y destino falsos para probar el orden de llamadas del runner.
+const Fake = struct {
+    batches_left: usize = 2,
+    fail_write: bool = false,
+    cancel_after_open: bool = false,
+    opened: bool = false,
+    closed: usize = 0,
+    begun: bool = false,
+    rows_written: usize = 0,
+    finished: bool = false,
+    aborted: usize = 0,
+    sequence: u64 = 0,
+    last_state: ?types.ExportState = null,
+
+    const columns = [_]types.Column{.{ .name = "ID", .logical_type = .int64, .nullable = false }};
+    const row = [_]types.Cell{types.Value{ .int64 = 1 }};
+    const rows = [_]types.Row{ &row, &row, &row };
+
+    fn from(pointer: *anyopaque) *Fake {
+        return @ptrCast(@alignCast(pointer));
+    }
+    fn listSchemas(_: *anyopaque, _: interfaces.Cancellation) interfaces.ModelError![][]const u8 {
+        return error.Internal;
+    }
+    fn listTables(_: *anyopaque, _: types.Identifier, _: interfaces.Cancellation) interfaces.ModelError![]types.TableRef {
+        return error.Internal;
+    }
+    fn open(pointer: *anyopaque, _: types.TableRef, _: interfaces.Cancellation) interfaces.ModelError![]const types.Column {
+        from(pointer).opened = true;
+        return &columns;
+    }
+    fn next(pointer: *anyopaque, _: interfaces.Cancellation) interfaces.ModelError!?batch_model.Batch {
+        const self = from(pointer);
+        if (self.batches_left == 0) return null;
+        self.batches_left -= 1;
+        self.sequence += 1;
+        return .{ .columns = &columns, .rows = &rows, .sequence = self.sequence };
+    }
+    fn close(pointer: *anyopaque) void {
+        from(pointer).closed += 1;
+    }
+    fn begin(pointer: *anyopaque, _: types.TableRef, _: []const types.Column, _: interfaces.Cancellation) interfaces.ModelError!void {
+        from(pointer).begun = true;
+    }
+    fn writeBatch(pointer: *anyopaque, value: batch_model.Batch, _: interfaces.Cancellation) interfaces.ModelError!void {
+        const self = from(pointer);
+        if (self.fail_write) return error.DestinationFailure;
+        self.rows_written += value.rows.len;
+    }
+    fn finish(pointer: *anyopaque, _: interfaces.Cancellation) interfaces.ModelError!void {
+        from(pointer).finished = true;
+    }
+    fn abort(pointer: *anyopaque) void {
+        from(pointer).aborted += 1;
+    }
+    fn isCancelled(pointer: *anyopaque) bool {
+        const self = from(pointer);
+        return self.cancel_after_open and self.opened;
+    }
+    fn publish(pointer: *anyopaque, event: Event) void {
+        from(pointer).last_state = event.state;
+    }
+
+    const source_vtable = interfaces.Source.VTable{ .list_schemas = listSchemas, .list_tables = listTables, .open = open, .next = next, .close = close };
+    const destination_vtable = interfaces.Destination.VTable{ .begin = begin, .write_batch = writeBatch, .finish = finish, .abort = abort };
+
+    fn runExport(self: *Fake) interfaces.ModelError!Event {
+        return run(
+            .{ .context = self, .vtable = &source_vtable },
+            .{ .context = self, .vtable = &destination_vtable },
+            .{ .schema = "S", .table = "T" },
+            .{ .context = self, .is_cancelled_fn = isCancelled },
+            .{},
+            .{ .context = self, .publish_fn = publish },
+        );
+    }
+};
+
+test "run copia todos los lotes, finaliza y cierra la fuente" {
+    var fake = Fake{};
+    const event = try fake.runExport();
+    try std.testing.expectEqual(types.ExportState.completed, event.state);
+    try std.testing.expectEqual(@as(u64, 6), event.rows_processed);
+    try std.testing.expectEqual(@as(u64, 2), event.current_batch);
+    try std.testing.expectEqual(@as(usize, 6), fake.rows_written);
+    try std.testing.expect(fake.finished);
+    try std.testing.expectEqual(@as(usize, 0), fake.aborted);
+    try std.testing.expectEqual(@as(usize, 1), fake.closed);
+    try std.testing.expectEqual(types.ExportState.completed, fake.last_state.?);
+}
+
+test "run aborta el destino si falla una escritura" {
+    var fake = Fake{ .fail_write = true };
+    try std.testing.expectError(error.DestinationFailure, fake.runExport());
+    try std.testing.expect(!fake.finished);
+    try std.testing.expectEqual(@as(usize, 1), fake.aborted);
+    try std.testing.expectEqual(@as(usize, 1), fake.closed);
+    try std.testing.expectEqual(types.ExportState.failed, fake.last_state.?);
+}
+
+test "run cancelado no inicia el destino y lo aborta" {
+    var fake = Fake{ .cancel_after_open = true };
+    try std.testing.expectError(error.Cancelled, fake.runExport());
+    try std.testing.expect(!fake.begun);
+    try std.testing.expect(!fake.finished);
+    try std.testing.expectEqual(@as(usize, 1), fake.aborted);
+    try std.testing.expectEqual(@as(usize, 1), fake.closed);
+    try std.testing.expectEqual(types.ExportState.cancelled, fake.last_state.?);
+}
