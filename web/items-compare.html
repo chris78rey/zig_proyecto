@@ -379,6 +379,13 @@
         return query.toString();
       }
 
+      // Fecha legible. Acepta texto ISO o un número; un número pequeño se
+      // interpreta como segundos (no milisegundos) para no mostrar fechas de 1970.
+      function formatDateTime(value) {
+        if (value === null || value === undefined || value === "") return "fecha no disponible";
+        const date = typeof value === "number" ? new Date(value < 1e12 ? value * 1000 : value) : new Date(value);
+        return Number.isNaN(date.getTime()) ? String(value) : date.toLocaleString("es-EC");
+      }
       function text(tag, className, value) {
         const node = document.createElement(tag);
         if (className) node.className = className;
@@ -1166,7 +1173,7 @@
             link.target = "_blank";
             link.rel = "noopener";
             link.append(text("strong", "", `Tipo ${run.tipo} · ${number(run.retained_count || 0)} pares`));
-            link.append(text("span", "", `${run.created_by} · ${new Date(run.created_at).toLocaleString("es-EC")} · ${run.state}`));
+            link.append(text("span", "", `${run.created_by} · ${formatDateTime(run.created_at)} · ${run.state}`));
             row.append(link);
             if (canDeleteRuns && run.state === "completed") {
               const remove = document.createElement("button");
@@ -1228,11 +1235,11 @@
           currentAutoSameThreshold = Number(run.auto_same_threshold ?? 94);
           mergePlanTemplate.href = `/api/v1/items/compare/${run.id}/merge-plan`;
           document.querySelector("#runner-panel").hidden = true;
-          document.querySelector("#review-banner-text").textContent = `REVISIÓN · TIPO ${run.tipo} · creada por ${run.created_by} · sugerir mismo desde ${run.auto_same_threshold ?? 94}% · ${new Date(run.created_at).toLocaleString("es-EC")}`;
+          document.querySelector("#review-banner-text").textContent = `REVISIÓN · TIPO ${run.tipo} · creada por ${run.created_by} · sugerir mismo desde ${run.auto_same_threshold ?? 94}% · ${formatDateTime(run.created_at)}`;
           document.querySelector("#change-run").hidden = false;
           statusCard.hidden = false;
           statusTitle.textContent = `Comparación guardada · ${run.created_by}`;
-          statusMessage.textContent = `${new Date(run.created_at).toLocaleString("es-EC")} · ${number(run.rows_processed)} registros procesados.`;
+          statusMessage.textContent = `${formatDateTime(run.created_at)} · ${number(run.rows_processed)} registros procesados.`;
           progress.value = 100;
           showResults(run);
           resultsSection.scrollIntoView({ behavior: "smooth", block: "start" });

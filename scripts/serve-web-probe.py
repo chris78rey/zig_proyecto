@@ -1123,8 +1123,8 @@ def attach_decision_audit(pairs):
         pair["audit_history"] = history.get(review_pair_id(pair), [])
 
 
-def create_comparison_run(run_id, tipo, threshold, auto_same_threshold, username):
-    now = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+def create_comparison_run(run_id, tipo, threshold, auto_same_threshold, username, created_at=None):
+    now = created_at or time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
     with sqlite3.connect(ITEM_REVIEW_DB) as db:
         db.execute("INSERT INTO comparison_runs (id,tipo,threshold,auto_same_threshold,state,created_by,created_at) VALUES (?,?,?,?,'queued',?,?)",
                    (run_id, tipo, threshold, auto_same_threshold, username, now))
@@ -1983,6 +1983,9 @@ class Handler(BaseHTTPRequestHandler):
                 self.send_json(507, {"error": "No se pudo preparar el directorio temporal."})
                 return
             items_compare_running = True
+            # Misma fecha (texto ISO en UTC) en memoria y en SQLite: la página la
+            # muestra igual se lea de una u otra copia.
+            created_at = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
             items_compare_jobs[job_id] = {
                 "id": job_id,
                 "tipo": tipo,
@@ -1994,10 +1997,10 @@ class Handler(BaseHTTPRequestHandler):
                 "expected_rows": row_count,
                 "current_batch": 0,
                 "results": [],
-                "created_at": time.time(),
+                "created_at": created_at,
             }
             try:
-                create_comparison_run(job_id, tipo, threshold, auto_same_threshold, request_context.username)
+                create_comparison_run(job_id, tipo, threshold, auto_same_threshold, request_context.username, created_at)
             except sqlite3.Error:
                 items_compare_jobs.pop(job_id, None)
                 items_compare_running = False
