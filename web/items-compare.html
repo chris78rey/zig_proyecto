@@ -88,7 +88,8 @@
           </div>
           <p id="group-summary" class="resolution-progress" role="status"></p>
           <form id="group-filters" class="group-filters">
-            <label class="group-search">Buscar<input name="q" type="search" maxlength="100" placeholder="Descripción, código o sección (ej.: guante 7)" autocomplete="off"></label>
+            <label class="group-search">Buscar<input name="q" type="search" maxlength="100" placeholder="Descripción, código o nombre de sección (ej.: guante 7, odontológico)" autocomplete="off"></label>
+            <label class="group-section">Sección<select name="section"><option value="">Todas las secciones</option><option value="mixed">Grupos entre secciones distintas</option></select></label>
             <label>Estado del grupo<select name="decision"><option value="pending" selected>Pendientes</option><option value="all">Todos</option><option value="unify">Mismo artículo</option><option value="skip">No empatar</option></select></label>
             <button type="submit">Buscar</button>
           </form>
@@ -139,6 +140,7 @@
       const groupsPagination = document.querySelector("#groups-pagination");
       // Modo foco: un solo grupo en pantalla mientras se trabaja en él.
       let focusedGroupId = null;
+      let lastGroupsTipo = "";
       let focusReturnPage = 1;
       let presenceTimer = null;
       const focusBar = document.createElement("div");
@@ -194,7 +196,30 @@
       const progressDetail = text("p", "review-progress-detail", "");
       progressPanel.append(progressText, progressBar, progressDetail);
       groupSummary.before(progressPanel);
-      const showProgress = progress => {
+      // Sección elegida: se recuerda por tipo en este navegador.
+      let sectionRestoredFor = null;
+      const sectionStorageKey = tipo => `itemsReviewSection:${tipo}`;
+      const sectionSelect = () => groupFilters.elements.section;
+      function renderSectionOptions(body) {
+        const select = sectionSelect();
+        const chosen = select.value;
+        select.options[1].textContent = `Grupos entre secciones distintas — faltan ${number(body.mixed_sections?.groups_pending ?? 0)} de ${number(body.mixed_sections?.groups_total ?? 0)}`;
+        while (select.options.length > 2) select.remove(2);
+        for (const entry of body.sections || []) {
+          select.add(new Option(`${entry.code} · ${entry.name || "Sin nombre"} — faltan ${number(entry.groups_pending)} de ${number(entry.groups_total)}`, entry.code));
+        }
+        select.value = [...select.options].some(option => option.value === chosen) ? chosen : "";
+      }
+      function restoreSavedSection(body) {
+        if (sectionRestoredFor === currentJobId) return false;
+        sectionRestoredFor = currentJobId;
+        const saved = localStorage.getItem(sectionStorageKey(body.tipo)) || "";
+        const select = sectionSelect();
+        if (!saved || select.value === saved || ![...select.options].some(option => option.value === saved)) return false;
+        select.value = saved;
+        return true;
+      }
+      const showProgress = (progress, body = {}) => {
         if (!progress) return;
         const done = progress.groups_total - progress.groups_pending;
         progressPanel.hidden = false;
@@ -208,6 +233,14 @@
         const parts = [`${percent} % completado`, `${number(progress.items_pending)} artículos pendientes`];
         if (progress.subgroups_without_master) parts.push(`${number(progress.subgroups_without_master)} subgrupos confirmados sin maestro`);
         progressDetail.textContent = parts.join(" · ");
+        const sectionCode = body.section || "";
+        const sectionEntry = sectionCode === "mixed"
+          ? { label: "Grupos entre secciones distintas", ...body.mixed_sections }
+          : (body.sections || []).find(entry => entry.code === sectionCode);
+        if (sectionCode && sectionEntry) {
+          const label = sectionEntry.label || `Sección ${sectionEntry.code} ${sectionEntry.name || ""}`.trim();
+          progressDetail.textContent += ` — ${label}: faltan ${number(sectionEntry.groups_pending)} de ${number(sectionEntry.groups_total)} grupos`;
+        }
       };
       const formatSince = value => new Date(value).toLocaleTimeString("es-EC", { hour: "2-digit", minute: "2-digit" });
       const presenceText = (others, prefix) => `${prefix} ${others.map(other => `${other.username} (desde las ${formatSince(other.since)})`).join(", ")}.`;
@@ -382,6 +415,11 @@
           card.append(badge);
         }
         card.append(text("h3", "item-description", item.DESCRIPCION));
+        if (item.SECCION_NOMBRE || item.SUBSECCION_NOMBRE) {
+          const place = text("p", "item-section", `${item.SBS_SCC_CODIGO} ${item.SECCION_NOMBRE || ""} › ${item.SBS_CODIGO} ${item.SUBSECCION_NOMBRE || ""}`);
+          place.title = "Sección › subsección del catálogo";
+          card.append(place);
+        }
         const key = document.createElement("dl");
         key.className = "key-list";
         for (const field of pkFields) {
@@ -542,6 +580,11 @@
         heading.className = "match-heading";
         heading.append(text("strong", "", `Grupo · ${group.members.length} artículos`));
         heading.append(text("span", "", `ID ${group.id.slice(0, 10)} · puntaje máximo ${group.max_score}% · ${group.links.length} relaciones`));
+        if (group.mixed_sections) {
+          const mixed = text("span", "group-mixed-sections", `Grupo entre secciones: ${group.sections.join(" · ")}`);
+          mixed.title = "Los artículos de este grupo están en secciones distintas del catálogo: puede ser un duplicado creado en otra sección.";
+          heading.append(mixed);
+        }
         card.append(heading);
         if (!focusedGroupId) {
           // En la lista, el grupo solo se puede consultar; para trabajar se entra en él.
@@ -848,15 +891,19 @@
           const decision = groupFilters.elements.decision.value;
           const search = groupFilters.elements.q.value.trim();
           const focus = focusedGroupId ? `&group=${focusedGroupId}` : "";
-          const response = await fetch(`/api/v1/items/compare/${currentJobId}/groups?page=${focusedGroupId ? 1 : page}&decision=${encodeURIComponent(decision)}&q=${encodeURIComponent(search)}${focus}`);
+          const sectionFilter = groupFilters.elements.section.value;
+          const response = await fetch(`/api/v1/items/compare/${currentJobId}/groups?page=${focusedGroupId ? 1 : page}&decision=${encodeURIComponent(decision)}&q=${encodeURIComponent(search)}&section=${encodeURIComponent(sectionFilter)}${focus}`);
           const body = await response.json();
           if (generation !== groupsGeneration) return;
           // La página pudo desaparecer al cerrar su último grupo.
           if (response.status === 400 && page > 1 && !focusedGroupId) return loadGroups(page - 1);
           if (!response.ok) throw new Error(body.error || "No se pudieron cargar los grupos.");
           currentGroupPage = body.page;
+          lastGroupsTipo = body.tipo;
           totalGroupPages = body.page_count;
-          showProgress(body.progress);
+          renderSectionOptions(body);
+          if (restoreSavedSection(body)) return loadGroups(1);
+          showProgress(body.progress, body);
           groupSummary.textContent = `${number(body.group_total)} grupos visibles · ${number(body.subgroup_total)} subgrupos confirmados como mismo artículo · ${number(body.group_skip)} con artículos marcados “No empatar” · ${number(body.group_pending)} con artículos por revisar${body.search ? ` · búsqueda «${body.search}»: ${number(body.group_total)} de ${number(body.group_count_all)} grupos` : ""}`;
           groupSummary.textContent += body.transactions_checked_at
             ? ` · transacciones consultadas el ${body.transactions_checked_at.slice(0, 10).split("-").reverse().join("/")} por ${body.transactions_checked_by}`
@@ -946,6 +993,10 @@
       previousPage.addEventListener("click", () => { if (currentPage > 1) loadPage(currentPage - 1); });
       nextPage.addEventListener("click", () => { if (currentPage < totalPages) loadPage(currentPage + 1); });
       groupFilters.addEventListener("submit", event => { event.preventDefault(); loadGroups(1); });
+      groupFilters.elements.section.addEventListener("change", () => {
+        if (lastGroupsTipo) localStorage.setItem(sectionStorageKey(lastGroupsTipo), groupFilters.elements.section.value);
+        loadGroups(1);
+      });
       const blockingReport = document.querySelector("#blocking-report");
       blockingReport.addEventListener("click", async () => {
         if (!currentJobId) return;

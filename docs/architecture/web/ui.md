@@ -48,6 +48,17 @@ auditoría. Solo el administrador (`ITEMS_COMPARE_RUNNER_USER`) puede reabrir
 subgrupos, reactivar artículos marcados «No empatar» o cambiar un maestro ya
 elegido; el servidor verifica estas reglas al guardar. Las asignaciones de
 corridas anteriores se conservan en SQLite como historial, pero ya no se usan.
+`SBS_SCC_CODIGO` y `SBS_CODIGO` son la sección y la subsección del catálogo;
+sus nombres se leen de `SIS.SECCIONES` y `SIS.SUBSECCIONES` (solo lectura, en
+memoria 30 minutos). Cada tarjeta muestra «sección › subsección» con código y
+nombre. El filtro «Sección» deja trabajar por área: cada opción indica cuántos
+grupos le faltan, y la opción «Grupos entre secciones distintas» reúne los
+grupos que mezclan secciones, que también llevan una marca en su encabezado.
+Un grupo entre secciones cuenta en cada sección que toca. La búsqueda encuentra
+también por nombre de sección o subsección. La sección elegida se recuerda por
+tipo en el navegador de cada persona. Los reportes de empates y de candidatos a
+bloqueo incluyen los nombres de sección y subsección.
+
 Sobre la lista hay un indicador de avance de toda la corrida: «Faltan X de Y
 grupos por revisar», con barra de progreso, porcentaje, artículos pendientes y
 subgrupos confirmados que aún no tienen maestro. Un grupo cuenta como revisado
@@ -87,12 +98,25 @@ maestra; sin esa selección, la confirmación permanece deshabilitada. Los
 subgrupos guardados se muestran colapsados con su cantidad de artículos y el
 maestro actual; al desplegarlos, el administrador puede cambiar el maestro o
 reabrir artículos.
-Christian puede descargar el reporte Excel de empates. La hoja `Empates a
-realizar` relaciona cada clave origen que se absorberá con la clave maestra,
-presenta por separado los campos `TIPO`, `SBS_SCC_CODIGO`, `SBS_CODIGO` y
-`CODIGO` del origen y del maestro, con columnas ampliadas para leer los códigos;
-la hoja `Pendientes de maestro` enumera subgrupos confirmados que aún requieren
-esa elección. El archivo es un plan de trabajo y no ejecuta cambios en Oracle.
+Christian puede descargar el reporte Excel de empates. Al generarlo se leen de
+`SIS.ITEMS` (solo lectura) el `USO` y el stock actuales de cada artículo; si
+Oracle no responde, el reporte sale igual sin esas columnas. Hojas:
+
+- `Resumen`: corrida, fecha, quién lo generó, fecha de la foto de
+  transacciones y conteos (orígenes a empatar, sin transacciones, con stock, ya
+  con `USO = P`, subgrupos sin maestro y no empatables).
+- `Empates a realizar`: cada clave origen con su clave maestra, los campos
+  `TIPO`, `SBS_SCC_CODIGO`, `SBS_CODIGO` y `CODIGO` por separado, quién y cuándo
+  lo decidió, transacciones de origen y maestro, stock y `USO` actuales del
+  origen y una acción sugerida.
+- `Claves a dar de baja`: una fila por artículo origen, con `TUPLA_SQL` lista
+  para pegar en un `IN (...)` sobre la clave primaria.
+- `Pendientes de maestro`: subgrupos confirmados que aún no tienen maestro.
+- `No empatables`: artículos marcados para no empatar, con quién y cuándo.
+
+La interpretación de `USO = A / P` como activo / pasivo se deduce de los datos
+y está pendiente de confirmar. El archivo es un plan de trabajo y no ejecuta
+cambios en Oracle.
 
 Christian configura por corrida el porcentaje mínimo para sugerir «Mismo
 artículo» (predeterminado 94 %, rango desde la similitud mínima hasta 100 %).
