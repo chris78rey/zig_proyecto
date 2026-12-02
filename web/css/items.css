@@ -69,3 +69,4 @@ footer{padding:18px 4px;color:#9aa8a3;font-size:11px}
 .group-enter{margin-left:auto;min-height:34px;padding:0 14px;font-size:12px;font-weight:750}
 .group-card-preview .group-workspace button,.group-card-preview .group-controls,.group-card-preview .group-subgroup-actions,.group-card-preview .group-reopen{display:none}.group-card-preview .group-workspace{pointer-events:none}
 .group-card .match-heading{flex-wrap:wrap;gap:6px 14px}
+.group-available-placeholder{position:relative;cursor:default}.group-available-placeholder>:not(.group-slot-overlay){visibility:hidden}.group-slot-overlay{position:absolute;inset:0;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:10px;padding:12px;border:2px dashed #9cc9b6;border-radius:12px;background:#f2f9f5;color:#2f6b58;font-size:12px;font-weight:750;text-align:center}.group-slot-return{min-height:32px;padding:0 12px;font-size:11px}
