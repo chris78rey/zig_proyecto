@@ -6,22 +6,20 @@ Aplicación local para explorar tablas Oracle, extraer filas por lotes y escribi
 
 Los contratos, el adaptador Oracle, el runner y un escritor Arrow/Parquet están
 conectados en un sondeo local acotado. Se verificó la exportación de 1.000 filas
-Oracle a un Parquet legible. La pantalla de prueba web local carga esquemas y
-tablas visibles en Oracle (incluido SIS cuando hay acceso), probar una muestra
-de hasta 1.000 filas y descargar el Parquet temporal, o exportar una tabla
-completa a `output/exports`; el dashboard principal continúa en modo
-demostración y la API general con exportación multiparte sigue pendiente.
+Oracle a un Parquet legible, y con `ORACLE_MAX_ROWS=all` el mismo sondeo exporta
+una tabla completa. La API general con exportación multiparte sigue pendiente.
 Consulta [`docs/architecture/integration.md`](docs/architecture/integration.md)
 para el estado y los límites actuales.
 
-La aplicación web local está enfocada temporalmente en comparar descripciones
+La aplicación web local está enfocada en comparar descripciones
 de `SIS.ITEMS` por tipo y revisar candidatos en grupos. La persona asignada puede
 confirmar subgrupos de artículos iguales o marcar artículos como «No empatar».
 Las decisiones y asignaciones quedan auditadas en
 `output/items-review/review.sqlite3`; Oracle no se modifica. La aplicación
 solicita iniciar sesión con una cuenta Oracle, valida sus datos contra Oracle y
 mantiene la contraseña solo en memoria durante la sesión. Las pantallas y rutas
-de exportación web están deshabilitadas mientras este sea el alcance de uso.
+de exportación web se retiraron; la exportación se hace con
+`scripts/oracle-read-probe.sh`.
 
 ## Flujo previsto
 

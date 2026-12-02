@@ -2,24 +2,13 @@
 
 ## Estado actual
 
-`web/` implementa la pantalla de selección y seguimiento del contrato
-[`http-api.md`](../http-api.md). El dashboard principal usa respuestas
-simuladas (`API_MODE = "mock"`). Además, `web/probe.html` permite una prueba
-real Oracle → Parquet a través de `scripts/serve-web-probe.py`. La pantalla
-carga esquemas y tablas visibles en Oracle; deja elegir el esquema (incluido
-`SIS`, si la cuenta tiene acceso) y después una tabla. La prueba lee como
-máximo 1.000 filas de la selección, no acepta un directorio desde el navegador
-y escucha solo en loopback. Tras validar Parquet, ofrece descargarlo una vez;
-el temporal se elimina después de la descarga o al cumplir 15 minutos.
-También ofrece exportar todas las filas a un único Parquet persistente en
-`output/exports`. Consulta estadísticas de Oracle y el espacio local libre
-antes de iniciar, y muestra el avance por lotes. El dashboard principal sigue
-en modo de demostración. La portada incluye una descarga local del archivo
-preparado `SIS.ITEMS` con `TIPO='I'` (9.864 registros y 50 campos), servido por
-una ruta fija accesible solo desde loopback. El enlace «Consultar SIS.ITEMS por
-tipo» abre una página aparte que carga los tipos y sus cantidades desde Oracle;
-la exportación del tipo seleccionado pasa por Zig/ODPI-C y produce un Excel con
-todos sus campos.
+`web/` contiene la aplicación de comparación y revisión de `SIS.ITEMS`
+(`items-compare.html`) y su pantalla de acceso (`login.html`), servidas por
+`scripts/serve-web-probe.py`. El dashboard de demostración, la pantalla de
+prueba Oracle → Parquet (`/probe`) y la exportación de `SIS.ITEMS` a Excel se
+retiraron junto con sus rutas; quedan en el historial de Git si hay que
+recuperarlas. La exportación general de tablas se hace hoy desde la línea de
+comandos con `scripts/oracle-read-probe.sh`.
 
 La página `/items/compare` ejecuta el flujo Zig para un solo `TIPO`, normaliza
 mayúsculas, acentos y puntuación, recupera hasta ocho candidatos por descripción
@@ -85,42 +74,9 @@ grupos y sus relaciones se ordenan por puntaje descendente; los artículos
 dentro del grupo se ordenan por su vínculo más fuerte.
 
 La página usa `GET /api/v1/items/types` para cargar los valores distintos de
-`TIPO` y su cantidad. `POST /api/v1/items/exports` acepta `{"tipo":"I"}`;
-devuelve un ID para consultar el progreso con `GET
-/api/v1/items/exports/{id}` y descargar el `.xlsx` terminado desde
-`GET /api/v1/items/exports/{id}/download`. El servidor limita a una exportación
-activa a la vez y guarda temporalmente el Parquet intermedio, que elimina al
-terminar la conversión.
-
-## Pantallas y estados
-
-- Carga inicial: obtiene esquemas y después tablas y columnas; cada carga tiene
-  estados deshabilitados y errores visibles.
-- Configuración: esquema, tabla, directorio como ruta escrita por el usuario y
-  tamaño de lote de 1 a 50.000 (predeterminado 10.000).
-- Progreso: estados queued, connecting, reading, writing, cancelling,
-  completed, cancelled y failed; contadores, velocidad, archivos, bytes,
-  tiempo, lote y error del contrato.
-- Cancelación: envía `DELETE`, muestra cancelling y continúa consultando hasta
-  el estado terminal.
-- Para ver el estado de error en modo demostración, usa `demo-error` en el
-  directorio destino. Esto solo modifica la respuesta simulada del navegador.
-
-El destino es texto porque el navegador no puede entregar una ruta absoluta del
-sistema de archivos al servidor a través de un selector web. El servidor Zig
-debe validar la ruta canónica contra la raíz autorizada definida en el contrato
-antes de iniciar cualquier escritura.
-
-## Conectar el backend real
-
-1. Servir `web/` desde el mismo origen que la API local.
-2. Cambiar `API_MODE` a `"http"` en `web/js/api.js`.
-3. Mantener las rutas y formas JSON de `docs/architecture/http-api.md`.
-4. El backend debe escuchar solo en loopback, devolver mensajes de error
-   seguros y no exponer credenciales. No se debe añadir conexión Oracle desde
-   JavaScript.
+`TIPO` y su cantidad. Las rutas que atiende el servidor están en
+[`http-api.md`](../http-api.md), apartado «Estado actual».
 
 La interfaz usa HTML, CSS y JavaScript nativos, sin dependencias de runtime,
 framework ni recursos remotos. El API general de catálogo, exportaciones
-asíncronas y cancelación sigue pendiente; la prueba real no cambia el dashboard
-principal a modo HTTP.
+asíncronas y cancelación descrito en `http-api.md` sigue pendiente.
