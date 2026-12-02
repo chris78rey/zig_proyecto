@@ -77,6 +77,12 @@
       const tableSelect = document.querySelector("#table");
       const tableHint = document.querySelector("#table-hint");
       const number = (value) => new Intl.NumberFormat("es-EC").format(value);
+      const formatBytes = (value) => {
+        if (!value) return "0 B";
+        const units = ["B", "KB", "MB", "GB", "TB"];
+        const index = Math.min(Math.floor(Math.log(value) / Math.log(1024)), units.length - 1);
+        return `${(value / (1024 ** index)).toFixed(index > 1 ? 1 : 0)} ${units[index]}`;
+      };
       const setOptions = (select, items, placeholder, valueOf, labelOf) => {
         select.replaceChildren(new Option(placeholder, ""));
         for (const item of items) select.add(new Option(labelOf(item), valueOf(item)));

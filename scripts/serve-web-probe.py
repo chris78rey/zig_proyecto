@@ -5,13 +5,16 @@ from pathlib import Path
 import json
 from io import BytesIO
 import hashlib
+import ipaddress
 import mimetypes
 import os
 import re
 import secrets
 import sqlite3
 import shutil
+import ssl
 import subprocess
+import sys
 import tempfile
 import threading
 import time
@@ -27,7 +30,16 @@ SIS_ITEMS_EXCEL = ROOT / "outputs" / "SIS_ITEMS_TIPO_I.xlsx"
 ITEM_EXPORT_ROOT = ROOT / "output" / "items-exports"
 ITEM_REVIEW_DB = ROOT / "output" / "items-review" / "review.sqlite3"
 ITEM_PRIMARY_KEY_FIELDS = ("TIPO", "SBS_SCC_CODIGO", "SBS_CODIGO", "CODIGO")
-HOST, PORT = "127.0.0.1", 8765
+LOCAL_HOST = "127.0.0.1"
+PORT = 8765
+LAN_MIN_PREFIX = 16
+LAN_BIND_RETRY_SECONDS = 30
+REQUEST_TIMEOUT_SECONDS = 30
+MAX_CONNECTIONS = 64
+LOGIN_BODY_LIMIT = 4096
+LOGIN_WINDOW_SECONDS = 15 * 60
+LOGIN_MAX_FAILURES_PER_USER = 5
+LOGIN_MAX_FAILURES_PER_IP = 20
 MAX_OUTPUT = 8192
 DOWNLOAD_TTL = 15 * 60
 EXCEL_NUMERIC_COLUMNS = {
@@ -61,6 +73,68 @@ def load_local_env():
 
 
 load_local_env()
+
+
+def log_event(message):
+    print(time.strftime("%Y-%m-%d %H:%M:%S ") + message, file=sys.stderr, flush=True)
+
+
+def load_lan_config():
+    """Devuelve la configuración LAN o None. La LAN solo se habilita de forma
+    explícita y siempre con TLS; un valor inválido nunca impide el acceso local."""
+    host = os.environ.get("WEB_LAN_HOST", "").strip()
+    if not host:
+        return None
+    cidr = os.environ.get("WEB_LAN_CIDR", "").strip()
+    cert = os.environ.get("WEB_TLS_CERT", "").strip()
+    key = os.environ.get("WEB_TLS_KEY", "").strip()
+    try:
+        if not cidr:
+            raise ValueError("falta WEB_LAN_CIDR")
+        address = ipaddress.ip_address(host)
+        network = ipaddress.ip_network(cidr, strict=False)
+        if address.version != 4 or network.version != 4:
+            raise ValueError("WEB_LAN_HOST y WEB_LAN_CIDR deben ser IPv4")
+        if not network.is_private or network.prefixlen < LAN_MIN_PREFIX:
+            raise ValueError(f"WEB_LAN_CIDR debe ser una red privada /{LAN_MIN_PREFIX} o más estrecha")
+        if address not in network:
+            raise ValueError("WEB_LAN_HOST debe pertenecer a WEB_LAN_CIDR")
+        if not cert or not key:
+            raise ValueError("faltan WEB_TLS_CERT y WEB_TLS_KEY; la LAN solo se sirve con TLS")
+        context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        context.minimum_version = ssl.TLSVersion.TLSv1_2
+        # Las rutas relativas se resuelven desde la raíz del proyecto.
+        context.load_cert_chain(ROOT / cert, ROOT / key)
+    except (ValueError, OSError) as error:
+        log_event(f"Acceso LAN deshabilitado: {error}")
+        return None
+    return {"host": str(address), "network": network, "tls": context}
+
+
+LAN = load_lan_config()
+login_failures = {}
+login_failures_lock = threading.Lock()
+
+
+def login_blocked(client_ip, username):
+    """True si la IP o el usuario superaron los intentos fallidos recientes."""
+    cutoff = time.time() - LOGIN_WINDOW_SECONDS
+    with login_failures_lock:
+        for key in list(login_failures):
+            login_failures[key] = [moment for moment in login_failures[key] if moment > cutoff]
+            if not login_failures[key]:
+                del login_failures[key]
+        return (len(login_failures.get(("ip", client_ip), ())) >= LOGIN_MAX_FAILURES_PER_IP
+                or len(login_failures.get(("user", username), ())) >= LOGIN_MAX_FAILURES_PER_USER)
+
+
+def record_login_failure(client_ip, username):
+    now = time.time()
+    with login_failures_lock:
+        login_failures.setdefault(("ip", client_ip), []).append(now)
+        login_failures.setdefault(("user", username), []).append(now)
+
+
 oracledb.init_oracle_client(lib_dir=os.environ.get("ORACLE_CLIENT_LIB_DIR", "/usr/lib/oracle/19.10/client64/lib"))
 downloads = {}
 downloads_lock = threading.Lock()
@@ -169,9 +243,10 @@ init_review_db()
 
 
 def oracle_connection():
+    # Siempre con la cuenta de quien inició sesión; nunca con la cuenta de
+    # servicio de .env, para que Oracle aplique los permisos de cada usuario.
     credentials = getattr(request_context, "credentials", None)
-    user = credentials[0] if credentials else os.environ.get("ORACLE_USER", "")
-    password = credentials[1] if credentials else os.environ.get("ORACLE_PASSWORD", "")
+    user, password = credentials if credentials else ("", "")
     host = os.environ.get("ORACLE_HOST", "")
     sid = os.environ.get("ORACLE_SID", "")
     if not user or not password:
@@ -350,6 +425,13 @@ def convert_items_parquet_to_excel(parquet_path, excel_path, tipo, row_count):
     sheet.column_dimensions["A"].width = 12
     sheet.column_dimensions["AB"].width = 22
     workbook.save(excel_path)
+
+
+def force_text_cell(cell):
+    """Guarda como texto literal cualquier cadena, para que una descripción de
+    Oracle que empiece por "=" no se abra en Excel como fórmula."""
+    if isinstance(cell.value, str):
+        cell.data_type = "s"
 
 
 def excel_column(index):
@@ -736,6 +818,7 @@ def group_merge_plan_workbook(run_id):
                     cell.number_format = "@"
                 if sheet is mapping_sheet and column_index == 18:
                     cell.number_format = '0.0"%"'
+                force_text_cell(cell)
             long_text = max((len(str(value)) for value in row_values if value is not None), default=0)
             sheet.row_dimensions[row_index].height = min(120, max(34, 15 * ((long_text + 89) // 90)))
         sheet.freeze_panes = "A4"
@@ -968,6 +1051,7 @@ def assignment_workbook(run_id):
             if index in (0, 1, 2, 3, 4, 5, 10) and value is not None:
                 cell.data_type = "s"
                 cell.number_format = "@"
+            force_text_cell(cell)
             if index in (8, 9):
                 cell.number_format = '0.0"%"'
             if index == 7:
@@ -1336,6 +1420,7 @@ def run_items_export(job_id, tipo, expected_rows, output_dir, credentials):
 def run_items_compare(job_id, tipo, threshold, expected_rows, output_dir, credentials):
     global items_compare_running
     started = time.monotonic()
+    persisted = False
     parquet_dir = output_dir / "parquet"
     parquet_dir.mkdir(parents=True, exist_ok=True)
     env = {
@@ -1387,6 +1472,7 @@ def run_items_compare(job_id, tipo, threshold, expected_rows, output_dir, creden
         records = pq.read_table(parquet_file, columns=columns).to_pylist()
         pairs, candidate_count = compare_item_records(records, threshold)
         persist_comparison_results(job_id, pairs, len(records), candidate_count)
+        persisted = True
         pairs = attach_item_decisions(pairs)
         attach_decision_audit(pairs)
         shutil.rmtree(output_dir, ignore_errors=True)
@@ -1402,10 +1488,17 @@ def run_items_compare(job_id, tipo, threshold, expected_rows, output_dir, creden
     except Exception as exc:
         shutil.rmtree(output_dir, ignore_errors=True)
         message = str(exc) if isinstance(exc, ValueError) else "No se pudo completar la comparación de descripciones."
-        with items_jobs_lock:
-            if job_id in items_compare_jobs:
-                items_compare_jobs[job_id].update({"state": "failed", "error": message})
-        update_comparison_run(job_id, "failed", error=message)
+        log_event(f"comparación {job_id} interrumpida: {type(exc).__name__}")
+        if persisted:
+            # Los resultados ya están guardados como corrida completada: se
+            # descarta la copia en memoria y el estado se lee desde SQLite.
+            with items_jobs_lock:
+                items_compare_jobs.pop(job_id, None)
+        else:
+            with items_jobs_lock:
+                if job_id in items_compare_jobs:
+                    items_compare_jobs[job_id].update({"state": "failed", "error": message})
+            update_comparison_run(job_id, "failed", error=message)
     finally:
         with items_jobs_lock:
             items_compare_running = False
@@ -1454,8 +1547,85 @@ def session_for(handler):
     return None, None
 
 
+class BoundedServer(ThreadingHTTPServer):
+    """Servidor con tope de conexiones simultáneas; `lan` es la configuración
+    LAN del listener o None para el de loopback."""
+    daemon_threads = True
+
+    def __init__(self, address, handler, lan=None):
+        super().__init__(address, handler)
+        self.lan = lan
+        self.slots = threading.BoundedSemaphore(MAX_CONNECTIONS)
+        if lan:
+            # El handshake se hace en el hilo de la conexión, con timeout,
+            # para que un cliente lento no bloquee el accept.
+            self.socket = lan["tls"].wrap_socket(self.socket, server_side=True, do_handshake_on_connect=False)
+
+    def process_request(self, request, client_address):
+        if not self.slots.acquire(blocking=False):
+            self.shutdown_request(request)
+            return
+        try:
+            super().process_request(request, client_address)
+        except BaseException:
+            self.slots.release()
+            raise
+
+    def process_request_thread(self, request, client_address):
+        try:
+            super().process_request_thread(request, client_address)
+        finally:
+            self.slots.release()
+
+    def handle_error(self, request, client_address):
+        # Handshakes fallidos, timeouts y cortes del cliente no son errores del servidor.
+        if isinstance(sys.exc_info()[1], OSError):
+            return
+        super().handle_error(request, client_address)
+
+
 class Handler(BaseHTTPRequestHandler):
     server_version = "OracleParquetProbe/1.0"
+    timeout = REQUEST_TIMEOUT_SECONDS
+
+    def setup(self):
+        if isinstance(self.request, ssl.SSLSocket):
+            self.request.settimeout(self.timeout)
+            self.request.do_handshake()
+        super().setup()
+
+    def send_response(self, code, message=None):
+        self.response_started = True
+        super().send_response(code, message)
+
+    def guarded(self, handler):
+        """Convierte cualquier excepción no prevista en una respuesta de error
+        en vez de cortar la conexión sin respuesta."""
+        self.response_started = False
+        try:
+            handler()
+        except OSError:
+            raise
+        except Exception as error:
+            log_event(f"error no controlado en {self.command} {urlsplit(self.path).path}: {type(error).__name__}")
+            if self.response_started:
+                raise
+            if isinstance(error, sqlite3.Error):
+                self.send_json(503, {"error": "No se pudo acceder a la base de revisión. Inténtalo de nuevo."})
+            else:
+                self.send_json(500, {"error": "Ocurrió un error interno al procesar la solicitud."})
+
+    def do_GET(self):
+        self.guarded(self.handle_get)
+
+    def do_POST(self):
+        self.guarded(self.handle_post)
+
+    def do_DELETE(self):
+        self.guarded(self.handle_delete)
+
+    def cookie_flags(self):
+        return "HttpOnly; SameSite=Strict; Path=/" + ("; Secure" if self.server.lan else "")
 
     def log_message(self, _format, *_args):
         # Evita guardar rutas/errores de los trabajos en logs innecesarios.
@@ -1473,12 +1643,27 @@ class Handler(BaseHTTPRequestHandler):
 
     def valid_local_request(self):
         host = self.headers.get("Host", "")
-        if host not in (f"{HOST}:{PORT}", f"localhost:{PORT}"):
+        lan = self.server.lan
+        try:
+            client = ipaddress.ip_address(self.client_address[0])
+        except ValueError:
+            return False
+        if lan:
+            allowed_hosts = {f"{lan['host']}:{PORT}"}
+            allowed_origins = {f"https://{lan['host']}:{PORT}"}
+            if client not in lan["network"]:
+                return False
+        else:
+            allowed_hosts = {f"{LOCAL_HOST}:{PORT}", f"localhost:{PORT}"}
+            allowed_origins = {f"http://{LOCAL_HOST}:{PORT}", f"http://localhost:{PORT}"}
+            if not client.is_loopback:
+                return False
+        if host not in allowed_hosts:
             return False
         origin = self.headers.get("Origin")
-        return not origin or origin in (f"http://{HOST}:{PORT}", f"http://localhost:{PORT}")
+        return not origin or origin in allowed_origins
 
-    def do_GET(self):
+    def handle_get(self):
         cleanup_expired_downloads()
         if not self.valid_local_request():
             self.send_error(403)
@@ -1490,7 +1675,9 @@ class Handler(BaseHTTPRequestHandler):
         else:
             _token, session = session_for(self)
             if not session:
-                if path.startswith("/api/"):
+                # Las descargas son navegaciones del navegador: se redirigen al
+                # login en vez de mostrar el JSON de error.
+                if path.startswith("/api/") and self.headers.get("Sec-Fetch-Mode") != "navigate":
                     self.send_json(401, {"error": "Inicia sesión con tu usuario Oracle."})
                 else:
                     self.send_response(302)
@@ -1893,8 +2080,14 @@ class Handler(BaseHTTPRequestHandler):
                         retained_canonical = existing_canonical[0] if existing_canonical else None
                         if retained_canonical and item_pk_tuple(json.loads(retained_canonical)) not in remaining_keys:
                             retained_canonical = None
+                        remaining_json = json.dumps(remaining_pks, ensure_ascii=False, sort_keys=True)
                         db.execute("UPDATE item_group_decisions SET members_json=?,canonical_pk=? WHERE run_id=? AND group_id=?",
-                                   (json.dumps(remaining_pks, ensure_ascii=False, sort_keys=True), retained_canonical, run_id, existing_id))
+                                   (remaining_json, retained_canonical, run_id, existing_id))
+                        # El subgrupo que queda cambió de miembros (y quizá perdió
+                        # su maestro): también se audita.
+                        db.execute("""INSERT INTO item_group_decision_audit
+                            (run_id,group_id,decision,canonical_pk,modified_by,modified_at,source_group_id,members_json) VALUES (?,?,?,?,?,?,?,?)""",
+                            (run_id, existing_id, "unify", retained_canonical, username, now, group_id, remaining_json))
                     else:
                         # A one-member remainder cannot stay confirmed as a same-item subgroup.
                         reopened_all = True
@@ -1908,7 +2101,11 @@ class Handler(BaseHTTPRequestHandler):
                 rows = db.execute("SELECT group_id,decision,members_json FROM item_group_decisions WHERE run_id=? AND source_group_id=?", (run_id, group_id)).fetchall()
                 for existing_id, existing_decision, existing_json in rows:
                     existing_keys = {item_pk_tuple(pk) for pk in json.loads(existing_json)}
-                    if existing_id == subgroup_id and existing_decision == "unify" and existing_keys == set(selected_keys):
+                    if decision == "unify" and existing_decision == "unify" and existing_keys == set(selected_keys):
+                        # Mismo subgrupo (p. ej. cambio de maestro). Tras una
+                        # reapertura parcial su id ya no coincide con el hash
+                        # de sus miembros, así que se conserva el id guardado.
+                        subgroup_id = existing_id
                         continue
                     if existing_decision in ("unify", "skip") and existing_keys.intersection(selected_keys):
                         self.send_json(409, {"error": "Uno o más artículos ya tienen una decisión guardada. Reábrela primero."})
@@ -2245,7 +2442,7 @@ class Handler(BaseHTTPRequestHandler):
         except Exception:
             self.send_json(503, {"error": "No se pudieron consultar los metadatos de la tabla."})
 
-    def do_POST(self):
+    def handle_post(self):
         cleanup_expired_downloads()
         if not self.valid_local_request():
             self.send_json(403, {"error": "Solicitud local no válida."})
@@ -2258,14 +2455,25 @@ class Handler(BaseHTTPRequestHandler):
         if route not in allowed_routes and decision_match is None and group_decision_match is None and assignment_import_match is None:
             self.send_json(404, {"error": "Ruta no encontrada."})
             return
+        # La sesión se comprueba antes de leer el cuerpo: sin autenticar solo
+        # se acepta el cuerpo pequeño del login.
+        token, session = (None, None) if route == "/api/v1/login" else session_for(self)
+        if route not in ("/api/v1/login", "/api/v1/logout") and not session:
+            self.send_json(401, {"error": "Inicia sesión con tu usuario Oracle."})
+            return
         try:
             length = int(self.headers.get("Content-Length", "0"))
-            limit = 20 * 1024 * 1024 if assignment_import_match else 131072
+            if route == "/api/v1/login":
+                limit = LOGIN_BODY_LIMIT
+            else:
+                limit = 20 * 1024 * 1024 if assignment_import_match else 131072
             if length < 0 or length > limit or (assignment_import_match and length == 0):
                 self.send_json(413, {"error": "Solicitud demasiado grande."})
                 return
             body = self.rfile.read(length)
             payload = {} if assignment_import_match or not body else json.loads(body)
+            if not isinstance(payload, dict):
+                raise ValueError("el cuerpo debe ser un objeto JSON")
         except (ValueError, json.JSONDecodeError):
             self.send_json(400, {"error": "Solicitud JSON no válida."})
             return
@@ -2274,9 +2482,18 @@ class Handler(BaseHTTPRequestHandler):
             if not isinstance(username, str) or not isinstance(password, str) or len(username) > 128 or len(password) > 512:
                 self.send_json(400, {"error": "Usuario o contraseña no válidos."})
                 return
+            client_ip = self.client_address[0]
+            user_key = username.strip().casefold()
+            if login_blocked(client_ip, user_key):
+                log_event(f"login bloqueado ip={client_ip} usuario={user_key!r}")
+                self.send_json(429, {"error": "Demasiados intentos fallidos. Espera unos minutos e inténtalo de nuevo."})
+                return
             if not validate_oracle_login(username, password):
+                record_login_failure(client_ip, user_key)
+                log_event(f"login fallido ip={client_ip} usuario={user_key!r}")
                 self.send_json(401, {"error": "No se pudo autenticar con Oracle. Verifica tus credenciales."})
                 return
+            log_event(f"login correcto ip={client_ip} usuario={user_key!r}")
             token = secrets.token_urlsafe(32)
             with sessions_lock:
                 sessions[token] = {"username": username, "credentials": (username, password),
@@ -2284,13 +2501,9 @@ class Handler(BaseHTTPRequestHandler):
             self.send_response(200)
             self.send_header("Content-Type", "application/json; charset=utf-8")
             self.send_header("Cache-Control", "no-store")
-            self.send_header("Set-Cookie", f"zig_session={token}; HttpOnly; SameSite=Strict; Path=/; Max-Age={SESSION_TTL}")
+            self.send_header("Set-Cookie", f"zig_session={token}; {self.cookie_flags()}; Max-Age={SESSION_TTL}")
             self.end_headers()
             self.wfile.write(b'{"authenticated":true}')
-            return
-        token, session = session_for(self)
-        if route != "/api/v1/logout" and not session:
-            self.send_json(401, {"error": "Inicia sesión con tu usuario Oracle."})
             return
         if session:
             request_context.credentials = session["credentials"]
@@ -2301,7 +2514,7 @@ class Handler(BaseHTTPRequestHandler):
                     sessions.pop(token, None)
             self.send_response(200)
             self.send_header("Content-Type", "application/json; charset=utf-8")
-            self.send_header("Set-Cookie", "zig_session=; HttpOnly; SameSite=Strict; Path=/; Max-Age=0")
+            self.send_header("Set-Cookie", f"zig_session=; {self.cookie_flags()}; Max-Age=0")
             self.end_headers()
             self.wfile.write(b'{"authenticated":false}')
             return
@@ -2369,7 +2582,9 @@ class Handler(BaseHTTPRequestHandler):
                 ["bash", str(PROBE)], cwd=ROOT, capture_output=True, text=True,
                 timeout=120, check=False,
                 env={**os.environ, "ORACLE_SCHEMA": schema, "ORACLE_TABLE": table,
-                     "PARQUET_OUTPUT_DIR": str(output_dir)},
+                     "PARQUET_OUTPUT_DIR": str(output_dir),
+                     "ORACLE_USER": request_context.credentials[0],
+                     "ORACLE_PASSWORD": request_context.credentials[1]},
             )
         except subprocess.TimeoutExpired:
             shutil.rmtree(output_dir, ignore_errors=True)
@@ -2414,7 +2629,7 @@ class Handler(BaseHTTPRequestHandler):
             "wall_ms": round((time.monotonic() - started) * 1000, 1),
         })
 
-    def do_DELETE(self):
+    def handle_delete(self):
         if not self.valid_local_request():
             self.send_json(403, {"error": "Solicitud local no válida."})
             return
@@ -2443,5 +2658,33 @@ class Handler(BaseHTTPRequestHandler):
 
 if __name__ == "__main__":
     cleanup_expired_downloads()
-    print(f"Prueba web Oracle → Parquet: http://{HOST}:{PORT}/probe", flush=True)
-    ThreadingHTTPServer((HOST, PORT), Handler).serve_forever()
+    local_server = BoundedServer((LOCAL_HOST, PORT), Handler)
+    print(f"Acceso local: http://localhost:{PORT}/", flush=True)
+
+    def serve_lan():
+        # La IP puede no estar asignada todavía al arrancar; se reintenta sin
+        # afectar al acceso local.
+        warned = False
+        while True:
+            try:
+                lan_server = BoundedServer((LAN["host"], PORT), Handler, lan=LAN)
+            except OSError as error:
+                if not warned:
+                    log_event(f"No se pudo abrir el acceso LAN en {LAN['host']}:{PORT} ({error}); "
+                              f"se reintenta cada {LAN_BIND_RETRY_SECONDS} s.")
+                    warned = True
+                time.sleep(LAN_BIND_RETRY_SECONDS)
+                continue
+            print(f"Acceso LAN: https://{LAN['host']}:{PORT}/ (solo {LAN['network']})", flush=True)
+            try:
+                lan_server.serve_forever()
+            finally:
+                lan_server.server_close()
+            return
+
+    if LAN:
+        threading.Thread(target=serve_lan, name="lan-web-server", daemon=True).start()
+    try:
+        local_server.serve_forever()
+    finally:
+        local_server.server_close()

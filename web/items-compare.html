@@ -148,6 +148,14 @@
       const groupsNext = document.querySelector("#groups-next");
       const groupsPageNumbers = document.querySelector("#groups-page-numbers");
       const groupsPageLabel = document.querySelector("#groups-page-label");
+      // Sesión caducada: cualquier respuesta 401 lleva al login en vez de
+      // dejar cada guardado fallando dentro de su tarjeta.
+      const nativeFetch = window.fetch.bind(window);
+      window.fetch = async (...args) => {
+        const response = await nativeFetch(...args);
+        if (response.status === 401) { location.replace("/login"); return new Promise(() => {}); }
+        return response;
+      };
       document.querySelector("#logout-button").addEventListener("click", async () => {
         const button = document.querySelector("#logout-button");
         button.disabled = true;
@@ -172,6 +180,10 @@
       let filteredCandidateCount = 0;
       let currentGroupPage = 1;
       let totalGroupPages = 1;
+      let groupsGeneration = 0;
+      let comparisonRunning = false;
+      // Selección en curso por grupo; sobrevive a la recarga de la lista.
+      const groupSelections = new Map();
       function currentFilters() {
         const values = new FormData(filterForm);
         const query = new URLSearchParams();
@@ -219,7 +231,7 @@
       });
       autoSameThreshold.addEventListener("input", () => { autoSameThresholdValue.value = autoSameThreshold.value; autoSameThresholdValue.textContent = autoSameThreshold.value; });
       syncAutoSameThresholdMinimum();
-      typeSelect.addEventListener("change", () => { compareButton.disabled = !typeSelect.value; resultsSection.hidden = true; errorMessage.hidden = true; });
+      typeSelect.addEventListener("change", () => { compareButton.disabled = comparisonRunning || !typeSelect.value; resultsSection.hidden = true; errorMessage.hidden = true; });
 
       function buildItemCard(label, item) {
         const card = document.createElement("article");
@@ -401,6 +413,14 @@
         selectedList.hidden = stateLine.hidden = !(group.pending_keys || []).length;
         drop.append(selectedList, stateLine);
         const memberKey = member => JSON.stringify(pkFields.map(field => String(member.pk[field] ?? "")));
+        const isPending = member => (group.pending_keys || []).some(pk => pkFields.every(field => String(pk[field] ?? "") === String(member.pk[field] ?? "")));
+        const remembered = groupSelections.get(group.id);
+        if (remembered && canReview) {
+          for (const member of group.members) {
+            if (remembered.keys.includes(memberKey(member)) && isPending(member)) selected.set(memberKey(member), member);
+          }
+          if (selected.has(remembered.master)) selectedMasterKey = remembered.master;
+        }
         const renderAvailable = () => {
           tray.replaceChildren();
           for (const member of group.members) {
@@ -420,13 +440,15 @@
               try {
                 const response = await fetch(`/api/v1/items/compare/${currentJobId}/groups/decisions`, { method:"POST", headers:{"Content-Type":"application/json"}, body:JSON.stringify({group_id:group.id,decision:"skip",member_pks:[member.pk]}) });
                 const body = await response.json(); if (!response.ok) throw new Error(body.error || "No se pudo marcar el artículo.");
-                groupFeedback.textContent = `Artículo marcado como “No empatar” por ${body.saved_by}. Quedó registrado en la auditoría.`; groupFeedback.hidden = false; await loadGroups(1);
+                groupFeedback.textContent = `Artículo marcado como “No empatar” por ${body.saved_by}. Quedó registrado en la auditoría.`; groupFeedback.hidden = false; await loadGroups(currentGroupPage);
               } catch(error) { groupFeedback.textContent = error.message; groupFeedback.hidden = false; skip.disabled = false; }
             });
             entry.append(skip); tray.append(entry);
           }
         };
         const renderSelected = () => {
+          if (selected.size) groupSelections.set(group.id, { keys: [...selected.keys()], master: selectedMasterKey });
+          else groupSelections.delete(group.id);
           selectedList.replaceChildren();
           for (const [key, member] of selected) {
             const isMaster = key === selectedMasterKey;
@@ -482,6 +504,7 @@
           save.textContent = `Confirmar subgrupo ${(group.subgroups || []).length + 1} y guardar maestro`;
         };
         updateButton();
+        if (selected.size) renderSelected();
         const feedback = text("span", "saved-label", "Selecciona dos o más artículos y marca uno como maestro.");
         save.addEventListener("click", async () => {
           save.disabled = true;
@@ -495,7 +518,8 @@
             if (!response.ok) throw new Error(body.error || "No se pudo guardar el grupo.");
             groupFeedback.textContent = `Subgrupo guardado con maestro ${pkFields.map(field => `${field}=${body.canonical_pk[field] ?? ""}`).join(" / ")} · por ${body.saved_by}.`;
             groupFeedback.hidden = false;
-            await loadGroups(1);
+            groupSelections.delete(group.id);
+            await loadGroups(currentGroupPage);
           } catch (error) {
             feedback.textContent = error.message;
           } finally { save.disabled = false; }
@@ -596,7 +620,7 @@
           restore.disabled = !canReview;
           restore.addEventListener("click", async () => {
             restore.disabled = true;
-            try { const response = await fetch(`/api/v1/items/compare/${currentJobId}/groups/decisions`, { method:"POST", headers:{"Content-Type":"application/json"}, body:JSON.stringify({group_id:group.id,decision:"pending",member_pks:[skipped.pk]}) }); const body = await response.json(); if (!response.ok) throw new Error(body.error || "No se pudo reactivar el artículo."); await loadGroups(1); }
+            try { const response = await fetch(`/api/v1/items/compare/${currentJobId}/groups/decisions`, { method:"POST", headers:{"Content-Type":"application/json"}, body:JSON.stringify({group_id:group.id,decision:"pending",member_pks:[skipped.pk]}) }); const body = await response.json(); if (!response.ok) throw new Error(body.error || "No se pudo reactivar el artículo."); await loadGroups(currentGroupPage); }
             catch(error) { groupFeedback.textContent = error.message; groupFeedback.hidden = false; restore.disabled = false; }
           }); entry.append(restore); skippedSelections.append(entry);
         }
@@ -619,6 +643,8 @@
 
       async function loadGroups(page = 1) {
         if (!currentJobId) return;
+        // Solo la petición más reciente puede pintar la lista.
+        const generation = ++groupsGeneration;
         groupsList.replaceChildren(text("p", "empty-results", "Construyendo grupos de similitud…"));
         groupsPrevious.disabled = true;
         groupsNext.disabled = true;
@@ -626,6 +652,9 @@
           const decision = groupFilters.elements.decision.value;
           const response = await fetch(`/api/v1/items/compare/${currentJobId}/groups?page=${page}&decision=${encodeURIComponent(decision)}`);
           const body = await response.json();
+          if (generation !== groupsGeneration) return;
+          // La página pudo desaparecer al cerrar su último grupo.
+          if (response.status === 400 && page > 1) return loadGroups(page - 1);
           if (!response.ok) throw new Error(body.error || "No se pudieron cargar los grupos.");
           currentGroupPage = body.page;
           totalGroupPages = body.page_count;
@@ -649,12 +678,16 @@
             groupsPageNumbers.append(button);
           }
         } catch (error) {
+          if (generation !== groupsGeneration) return;
           groupsList.replaceChildren(text("p", "error-message", error.message));
+          groupsPrevious.disabled = currentGroupPage <= 1;
+          groupsNext.disabled = currentGroupPage >= totalGroupPages;
         }
       }
 
       function showResults(job) {
         resultsList.replaceChildren();
+        if (currentJobId !== job.id) groupSelections.clear();
         currentJobId = job.id;
         assignmentTemplate.href = `/api/v1/items/compare/${job.id}/assignments/template`;
         mergePlanTemplate.href = `/api/v1/items/compare/${job.id}/merge-plan`;
@@ -748,11 +781,28 @@
         resultsSection.hidden = true;
       });
 
-      async function poll(job) {
+      const finishComparison = () => { comparisonRunning = false; compareButton.disabled = !typeSelect.value; };
+      async function poll(job, failures = 0) {
+        let state;
         try {
           const response = await fetch(`/api/v1/items/compare/${encodeURIComponent(job.id)}`);
-          const state = await response.json();
-          if (!response.ok) throw new Error(state.error || "No se pudo consultar el progreso.");
+          state = await response.json();
+          if (response.status >= 500) throw new Error(state.error || "No se pudo consultar el progreso.");
+          if (!response.ok) state = { state: "failed", error: state.error || "No se pudo consultar el progreso." };
+        } catch (error) {
+          // Un fallo de red o del servidor no significa que el trabajo terminó:
+          // se reintenta con espera creciente antes de rendirse.
+          if (failures < 5) {
+            statusMessage.textContent = "Se perdió la conexión con el servidor; reintentando…";
+            setTimeout(() => poll(job, failures + 1), 1200 * 2 ** failures);
+            return;
+          }
+          errorMessage.textContent = `${error.message} La comparación puede seguir en curso; revisa las corridas guardadas en unos minutos.`;
+          errorMessage.hidden = false;
+          finishComparison();
+          return;
+        }
+        try {
           progress.value = state.expected_rows ? Math.min(99, state.rows_processed * 100 / state.expected_rows) : 0;
           if (state.state === "comparing") {
             statusTitle.textContent = "Comparando descripciones…";
@@ -771,7 +821,7 @@
             reviewLink.rel = "noopener";
             reviewLink.textContent = "Abrir pares en la ventana de expertos ↗";
             statusMessage.append(" ", reviewLink);
-            compareButton.disabled = false;
+            finishComparison();
             resultsSection.hidden = true;
             loadSavedRuns();
             return;
@@ -781,7 +831,7 @@
         } catch (error) {
           errorMessage.textContent = error.message;
           errorMessage.hidden = false;
-          compareButton.disabled = false;
+          finishComparison();
         }
       }
 
@@ -884,6 +934,7 @@
 
       form.addEventListener("submit", async event => {
         event.preventDefault();
+        comparisonRunning = true;
         compareButton.disabled = true;
         errorMessage.hidden = true;
         resultsSection.hidden = true;
@@ -903,7 +954,7 @@
         } catch (error) {
           errorMessage.textContent = error.message;
           errorMessage.hidden = false;
-          compareButton.disabled = false;
+          finishComparison();
         }
       });
 

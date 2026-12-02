@@ -2,9 +2,34 @@
 
 Contrato para `src/web` y la interfaz. JSON UTF-8; todas las rutas se sirven
 desde el mismo origen local. El servidor escucha en `127.0.0.1` por defecto.
+El acceso desde la LAN es opcional, solo por HTTPS y restringido a la red
+indicada: requiere `WEB_LAN_HOST`, `WEB_LAN_CIDR`, `WEB_TLS_CERT` y
+`WEB_TLS_KEY` (ver `.env.example`). El login limita los intentos fallidos por
+IP y por usuario y los registra sin la contraseña.
 No habilitar CORS general. Los nombres Oracle se validan como identificadores y
 se pasan al adaptador mediante parámetros/quoting seguro, nunca interpolación
 SQL sin validar.
+
+## Estado actual
+
+Este documento es el contrato previsto para la API en Zig (`src/web`), que aún
+no existe. Hoy la aplicación la sirve `scripts/serve-web-probe.py`, enfocada en
+comparar descripciones de `SIS.ITEMS`, y solo responde estas rutas:
+
+- `POST /api/v1/login`, `POST /api/v1/logout`, `GET /api/v1/session`.
+- `GET /api/v1/items/types`.
+- `POST /api/v1/items/compare`, `GET /api/v1/items/compare/runs`,
+  `GET /api/v1/items/compare/{id}`, `DELETE /api/v1/items/compare/runs/{id}`.
+- `GET /api/v1/items/compare/{id}/groups`,
+  `POST /api/v1/items/compare/{id}/groups/decisions`,
+  `POST /api/v1/items/compare/{id}/decisions`.
+- `GET /api/v1/items/compare/{id}/assignments/template`,
+  `POST /api/v1/items/compare/{id}/assignments/import`,
+  `GET /api/v1/items/compare/{id}/merge-plan`.
+
+Sus errores usan la forma `{"error":"mensaje"}`. El catálogo de esquemas, las
+exportaciones y el resto de este documento están deshabilitados en ese
+servidor (responden `404`) y describen la API objetivo.
 
 ## Esquemas y tablas
 
