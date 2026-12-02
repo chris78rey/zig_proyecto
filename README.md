@@ -40,7 +40,13 @@ La conexión Oracle será de solo lectura. Las credenciales y la configuración 
 ## Pruebas
 
 - `zig build test` ejecuta las pruebas unitarias (citado SQL, validación de la
-  configuración Oracle y orden de llamadas del runner). No necesita Oracle.
+  configuración Oracle, orden de llamadas del runner y el acuerdo de salida
+  entre el exportador y el servidor web). No necesita Oracle.
+- El acuerdo de salida está en `src/export/protocol_fixture.txt`: el exportador
+  (`src/export/protocol.zig`) debe producir esas líneas y el servidor
+  (`scripts/export_protocol.py`) debe reconocerlas. Si cambias un mensaje que lee
+  el servidor, actualiza los tres a la vez. La parte Python también se puede
+  correr sola: `python3 -m unittest discover -s scripts -p 'test_*.py'`.
 - `bash scripts/oracle-read-probe.sh` compila, exporta 1.000 filas reales a un
   directorio temporal y verifica el Parquet con PyArrow.
 
