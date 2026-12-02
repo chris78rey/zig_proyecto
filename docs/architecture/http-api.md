@@ -21,7 +21,11 @@ comparar descripciones de `SIS.ITEMS`, y solo responde estas rutas:
 - `POST /api/v1/items/compare`, `GET /api/v1/items/compare/runs`,
   `GET /api/v1/items/compare/{id}`, `DELETE /api/v1/items/compare/runs/{id}`.
 - `GET /api/v1/items/compare/{id}/groups` (admite `q` para buscar por
-  descripción, código o sección),
+  descripción, código o sección, y `group` para pedir un solo grupo sin
+  importar filtro ni búsqueda; cada grupo trae `in_use_by`),
+  `POST /api/v1/items/compare/{id}/groups/{grupo}/presence` con
+  `{"action":"enter"|"heartbeat"|"leave"}`, que devuelve quién más está en
+  el grupo,
   `POST /api/v1/items/compare/{id}/groups/decisions`,
   `POST /api/v1/items/compare/{id}/decisions`.
 - `GET /api/v1/items/compare/{id}/merge-plan` (solo el administrador).

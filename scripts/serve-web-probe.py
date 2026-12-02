@@ -133,6 +133,11 @@ items_compare_jobs = {}
 items_compare_running = False
 items_review_lock = threading.Lock()
 transactions_snapshot_lock = threading.Lock()
+# Quién está trabajando en qué grupo. Solo en memoria: es un aviso, no un
+# bloqueo, y se pierde al reiniciar sin consecuencias.
+group_presence = {}
+group_presence_lock = threading.Lock()
+PRESENCE_TTL_SECONDS = 90
 request_context = threading.local()
 sessions = {}
 sessions_lock = threading.Lock()
@@ -421,6 +426,45 @@ def calculate_price_difference(pair):
 
 def item_pk_tuple(item):
     return tuple("" if item.get(field) is None else str(item.get(field)) for field in ITEM_PRIMARY_KEY_FIELDS)
+
+
+def _prune_presence(now):
+    for key in list(group_presence):
+        group_presence[key] = {user: entry for user, entry in group_presence[key].items()
+                               if now - entry["last_seen"] <= PRESENCE_TTL_SECONDS}
+        if not group_presence[key]:
+            del group_presence[key]
+
+
+def update_group_presence(run_id, group_id, username, action):
+    """Registra la entrada, el latido o la salida de un usuario en un grupo y
+    devuelve los demás usuarios presentes. Un usuario solo está en un grupo."""
+    now = time.time()
+    user_key = username.casefold()
+    with group_presence_lock:
+        _prune_presence(now)
+        if action in ("enter", "heartbeat"):
+            for key, users in group_presence.items():
+                if key != (run_id, group_id):
+                    users.pop(user_key, None)
+            users = group_presence.setdefault((run_id, group_id), {})
+            entry = users.get(user_key)
+            since = entry["since"] if entry and action == "heartbeat" else now
+            users[user_key] = {"username": username, "since": since, "last_seen": now}
+        elif action == "leave":
+            group_presence.get((run_id, group_id), {}).pop(user_key, None)
+        _prune_presence(now)
+    return group_presence_others(run_id, group_id, username)
+
+
+def group_presence_others(run_id, group_id, username):
+    now = time.time()
+    with group_presence_lock:
+        users = group_presence.get((run_id, group_id), {})
+        return [{"username": entry["username"],
+                 "since": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(entry["since"]))}
+                for user, entry in sorted(users.items(), key=lambda item: item[1]["since"])
+                if user != username.casefold() and now - entry["last_seen"] <= PRESENCE_TTL_SECONDS]
 
 
 def group_matches_search(group, terms):
@@ -1176,7 +1220,11 @@ class Handler(BaseHTTPRequestHandler):
             if decision_filter not in ("pending", "unify", "skip", "manual", "all"):
                 decision_filter = "pending"
             search = query.get("q", [""])[0][:100]
-            self.items_compare_groups(groups_match.group(1), page, decision_filter, search)
+            focus_group = query.get("group", [""])[0]
+            if focus_group and not re.fullmatch(r"[0-9a-f]{24}", focus_group):
+                self.send_json(400, {"error": "El grupo solicitado no es válido."})
+                return
+            self.items_compare_groups(groups_match.group(1), page, decision_filter, search, focus_group or None)
             return
         merge_plan_match = re.fullmatch(r"/api/v1/items/compare/([0-9a-f]{32})/merge-plan", path)
         if merge_plan_match:
@@ -1297,7 +1345,7 @@ class Handler(BaseHTTPRequestHandler):
                 })
         self.send_json(200, response)
 
-    def items_compare_groups(self, run_id, page=1, decision_filter="pending", search=""):
+    def items_compare_groups(self, run_id, page=1, decision_filter="pending", search="", focus_group=None):
         if comparison_run_state(run_id) in (None, "deleted"):
             self.send_json(404, {"error": "La corrida no existe o fue retirada del historial."})
             return
@@ -1309,7 +1357,9 @@ class Handler(BaseHTTPRequestHandler):
         attach_group_decisions(run_id, groups)
         username = request_context.username
         can_manage = username.casefold() == COMPARISON_RUNNER_USER
-        search_terms = normalize_item_description(search).split()
+        # Un grupo concreto se devuelve sin importar el filtro ni la búsqueda:
+        # al decidir puede dejar de ser "pendiente" y el revisor sigue en él.
+        search_terms = [] if focus_group else normalize_item_description(search).split()
         visible = []
         for group in groups:
             best_link_score = {}
@@ -1337,7 +1387,12 @@ class Handler(BaseHTTPRequestHandler):
             "skip": sum(1 for group in visible if has_skipped_members(group)),
             "manual": 0,
         }
-        if decision_filter == "pending":
+        if focus_group:
+            filtered = [group for group in visible if group["id"] == focus_group]
+            if not filtered:
+                self.send_json(404, {"error": "El grupo ya no forma parte de esta corrida."})
+                return
+        elif decision_filter == "pending":
             filtered = [group for group in visible if has_pending_members(group)]
         elif decision_filter == "unify":
             # A component can contain a confirmed same-item subset and still
@@ -1359,6 +1414,7 @@ class Handler(BaseHTTPRequestHandler):
             group.pop("member_keys", None)
             for member in group["members"]:
                 member["transactions"] = item_transactions(checked_at, transaction_counts, member["pk"])
+            group["in_use_by"] = group_presence_others(run_id, group["id"], username)
             page_groups.append(group)
         self.send_json(200, {
             "id": run_id, "tipo": run["tipo"], "auto_same_threshold": run.get("auto_same_threshold", 94),
@@ -1622,8 +1678,9 @@ class Handler(BaseHTTPRequestHandler):
         decision_match = re.fullmatch(r"/api/v1/items/compare/([0-9a-f]{32})/decisions", route)
         group_decision_match = re.fullmatch(r"/api/v1/items/compare/([0-9a-f]{32})/groups/decisions", route)
         transactions_match = re.fullmatch(r"/api/v1/items/compare/([0-9a-f]{32})/transactions", route)
+        presence_match = re.fullmatch(r"/api/v1/items/compare/([0-9a-f]{32})/groups/([0-9a-f]{24})/presence", route)
         allowed_routes = ("/api/v1/login", "/api/v1/logout", "/api/v1/items/compare")
-        if route not in allowed_routes and decision_match is None and group_decision_match is None and transactions_match is None:
+        if route not in allowed_routes and decision_match is None and group_decision_match is None and transactions_match is None and presence_match is None:
             self.send_json(404, {"error": "Ruta no encontrada."})
             return
         # La sesión se comprueba antes de leer el cuerpo: sin autenticar solo
@@ -1697,6 +1754,17 @@ class Handler(BaseHTTPRequestHandler):
             return
         if transactions_match:
             self.refresh_item_transactions(transactions_match.group(1))
+            return
+        if presence_match:
+            action = payload.get("action")
+            if action not in ("enter", "heartbeat", "leave"):
+                self.send_json(400, {"error": "Acción de presencia no válida."})
+                return
+            if comparison_run_state(presence_match.group(1)) != "completed":
+                self.send_json(404, {"error": "La corrida no está disponible."})
+                return
+            others = update_group_presence(presence_match.group(1), presence_match.group(2), request_context.username, action)
+            self.send_json(200, {"others": others})
             return
         if route == "/api/v1/items/compare":
             if request_context.username.casefold() != COMPARISON_RUNNER_USER:
