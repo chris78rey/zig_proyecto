@@ -524,6 +524,20 @@ def group_matches_search(group, terms):
     return all(term in haystack for term in terms)
 
 
+def subsection_progress(groups, names, section):
+    stats = {}
+    for group in groups:
+        for key in group["subsections"]:
+            section_code, code = key.split("/", 1)
+            if section_code != section:
+                continue
+            entry = stats.setdefault(code, {"code": code, "name": names["subsections"].get((section_code, code), ""),
+                                            "groups_total": 0, "groups_pending": 0})
+            entry["groups_total"] += 1
+            entry["groups_pending"] += bool(group.get("pending_keys"))
+    return [stats[code] for code in sorted(stats)]
+
+
 def section_progress(groups, names):
     stats = {}
     for group in groups:
@@ -535,7 +549,7 @@ def section_progress(groups, names):
 
 
 def snapshot_item_transactions(run_id, tipo, credentials, username):
-    """Cuenta en SIS.TRANSACCIONES los movimientos de cada artículo de la corrida
+    """Cuenta en SIS.TRANSACCIONES los movimientos de cada artículo de la comparación
     y guarda esa foto en SQLite. Solo lee Oracle; los valores quedan fijos hasta
     que se vuelva a consultar."""
     with sqlite3.connect(ITEM_REVIEW_DB) as db:
@@ -560,7 +574,7 @@ def snapshot_item_transactions(run_id, tipo, credentials, username):
                 key = item_pk_tuple({"TIPO": tipo, "SBS_SCC_CODIGO": scc, "SBS_CODIGO": sbs, "CODIGO": codigo})
                 counts[key] = (int(total), last.strftime("%Y-%m-%d") if last else None)
     now = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
-    # Se guardan todos los artículos del TIPO, no solo los de la corrida: el
+    # Se guardan todos los artículos del TIPO, no solo los de la comparación: el
     # reporte de candidatos a bloqueo cubre el catálogo completo.
     rows = [(run_id, json.dumps(key, ensure_ascii=False), *counts[key]) for key in sorted(counts)]
     with sqlite3.connect(ITEM_REVIEW_DB) as db:
@@ -574,7 +588,7 @@ def snapshot_item_transactions(run_id, tipo, credentials, username):
 
 
 def item_review_status(run_id, run):
-    """Clave de artículo -> situación en la revisión por grupos de la corrida."""
+    """Clave de artículo -> situación en la revisión por grupos de la comparación."""
     groups = build_comparison_groups(run_id, run["results"], run.get("auto_same_threshold", 94))
     attach_group_decisions(run_id, groups)
     status = {}
@@ -632,7 +646,7 @@ def blocking_report_workbook(run_id, credentials):
 
     run = load_comparison_run(run_id)
     if run is None or run.get("state") != "completed":
-        return None, "La corrida no está disponible."
+        return None, "La comparación no está disponible."
     with sqlite3.connect(ITEM_REVIEW_DB) as db:
         scope = db.execute("SELECT transactions_scope FROM comparison_runs WHERE id=?", (run_id,)).fetchone()
     checked_at, checked_by, counts = load_item_transactions(run_id)
@@ -726,7 +740,7 @@ def blocking_report_workbook(run_id, credentials):
 
 def load_item_transactions(run_id):
     """Devuelve (consultado_el, consultado_por, {clave: {"count", "last"}}).
-    Si la corrida nunca se consultó, consultado_el es None."""
+    Si la comparación nunca se consultó, consultado_el es None."""
     with sqlite3.connect(ITEM_REVIEW_DB) as db:
         run = db.execute("SELECT transactions_checked_at,transactions_checked_by FROM comparison_runs WHERE id=?", (run_id,)).fetchone()
         if not run or not run[0]:
@@ -909,7 +923,7 @@ def group_merge_plan_workbook(run_id, credentials=None, generated_by=None):
         "TIPO_ORIGEN", "SBS_SCC_CODIGO_ORIGEN", "SBS_CODIGO_ORIGEN", "CODIGO_ORIGEN",
         "DESCRIPCION_ORIGEN", "TIPO_MAESTRO", "SBS_SCC_CODIGO_MAESTRO",
         "SBS_CODIGO_MAESTRO", "CODIGO_MAESTRO", "DESCRIPCION_MAESTRO", "ACCION",
-        "ID_CORRIDA", "ID_GRUPO", "ID_SUBGRUPO", "DECIDIDO_POR",
+        "ID_COMPARACION", "ID_GRUPO", "ID_SUBGRUPO", "DECIDIDO_POR",
         "FECHA_DECISION", "PUNTAJE_SUBGRUPO",
         "TRANSACCIONES_ORIGEN", "TRANSACCIONES_MAESTRO", "TRANSACCIONES_CONSULTADAS_EL",
         "STOCK_ORIGEN_ACTUAL", "USO_ORIGEN_ACTUAL", "ACCION_SUGERIDA",
@@ -918,7 +932,7 @@ def group_merge_plan_workbook(run_id, credentials=None, generated_by=None):
     names = load_section_names(credentials)
     block_headers = [*ITEM_PRIMARY_KEY_FIELDS, "DESCRIPCION", "SECCION", "SUBSECCION", "CLAVE_MAESTRO", "TRANSACCIONES", "STOCK_ACTUAL",
                      "USO_ACTUAL", "ACCION_SUGERIDA", "TUPLA_SQL"]
-    skipped_headers = [*ITEM_PRIMARY_KEY_FIELDS, "DESCRIPCION", "SECCION", "SUBSECCION", "MARCADO_POR", "FECHA_DECISION", "ID_GRUPO", "ID_CORRIDA"]
+    skipped_headers = [*ITEM_PRIMARY_KEY_FIELDS, "DESCRIPCION", "SECCION", "SUBSECCION", "MARCADO_POR", "FECHA_DECISION", "ID_GRUPO", "ID_COMPARACION"]
     checked_at, _checked_by, transaction_counts = load_item_transactions(run_id)
 
     def transaction_total(pk):
@@ -926,7 +940,7 @@ def group_merge_plan_workbook(run_id, credentials=None, generated_by=None):
         return info["count"] if info else None
     pending_headers = [
         "ARTICULOS_CONFIRMADOS", "ARTICULOS_DEL_SUBGRUPO",
-        "DECIDIDO_POR", "FECHA_DECISION", "ID_CORRIDA", "ID_GRUPO", "ID_SUBGRUPO",
+        "DECIDIDO_POR", "FECHA_DECISION", "ID_COMPARACION", "ID_GRUPO", "ID_SUBGRUPO",
     ]
     mapping_rows, pending_rows, block_rows, skipped_rows = [], [], [], []
     for group in groups:
@@ -1028,7 +1042,7 @@ def group_merge_plan_workbook(run_id, credentials=None, generated_by=None):
                 if header.endswith("_MAESTRO") and not header.startswith("TRANSACCIONES"):
                     cell.fill = PatternFill("solid", fgColor="EAF6EF")
                 text_columns = {*(f"{field}_{side}" for field in ITEM_PRIMARY_KEY_FIELDS for side in ("ORIGEN", "MAESTRO")),
-                                *ITEM_PRIMARY_KEY_FIELDS, "ID_CORRIDA", "ID_GRUPO", "ID_SUBGRUPO", "CLAVE_MAESTRO", "TUPLA_SQL"}
+                                *ITEM_PRIMARY_KEY_FIELDS, "ID_COMPARACION", "ID_GRUPO", "ID_SUBGRUPO", "CLAVE_MAESTRO", "TUPLA_SQL"}
                 if header in text_columns and value is not None:
                     cell.value = str(value)
                     cell.number_format = "@"
@@ -1039,7 +1053,7 @@ def group_merge_plan_workbook(run_id, credentials=None, generated_by=None):
             sheet.row_dimensions[row_index].height = min(120, max(34, 15 * ((long_text + 89) // 90)))
         sheet.freeze_panes = "A4"
         sheet.auto_filter.ref = f"A3:{excel_column(len(headers))}{max(3, sheet.max_row)}"
-    widths = {"DESCRIPCION": 42, "SECCION": 34, "SUBSECCION": 34, "ARTICULOS_DEL_SUBGRUPO": 90, "ID_CORRIDA": 35, "ACCION_SUGERIDA": 50, "ACCION": 24, "TUPLA_SQL": 26}
+    widths = {"DESCRIPCION": 42, "SECCION": 34, "SUBSECCION": 34, "ARTICULOS_DEL_SUBGRUPO": 90, "ID_COMPARACION": 35, "ACCION_SUGERIDA": 50, "ACCION": 24, "TUPLA_SQL": 26}
     for sheet, headers in ((mapping_sheet, mapping_headers), (block_sheet, block_headers), (pending_sheet, pending_headers), (skipped_sheet, skipped_headers)):
         for column_index, header in enumerate(headers, 1):
             width = next((value for prefix, value in widths.items() if header.startswith(prefix)), max(14, min(27, len(header) + 4)))
@@ -1052,7 +1066,7 @@ def group_merge_plan_workbook(run_id, credentials=None, generated_by=None):
         [f"PLAN DE EMPATES · SIS.ITEMS TIPO {run['tipo']}"],
         ["Reporte de apoyo para preparar la actualización en Oracle. No ejecuta cambios."],
         [],
-        ["Corrida", run_id],
+        ["Comparación", run_id],
         ["Generado el", time.strftime("%Y-%m-%d %H:%M:%S")],
         ["Generado por", generated_by or ""],
         ["Transacciones consultadas el", checked_at[:10] if checked_at else "Sin consultar"],
@@ -1139,7 +1153,7 @@ def persist_comparison_results(run_id, pairs, row_count, candidate_count):
 def comparison_run_list(username, can_manage):
     with sqlite3.connect(ITEM_REVIEW_DB) as db:
         db.row_factory = sqlite3.Row
-        # Sin asignaciones: cualquier usuario Oracle ve las corridas completadas;
+        # Sin asignaciones: cualquier usuario Oracle ve las comparaciones completadas;
         # solo el responsable ve además las que están en curso o fallaron.
         if not can_manage:
             return [dict(row) for row in db.execute(
@@ -1292,7 +1306,7 @@ def run_items_compare(job_id, tipo, threshold, expected_rows, output_dir, creden
                 created_by = items_compare_jobs[job_id].get("created_by", "desconocido")
             snapshot_item_transactions(job_id, tipo, credentials, created_by)
         except Exception as error:
-            # La corrida sirve igual sin la foto; se puede consultar después.
+            # La comparación sirve igual sin la foto; se puede consultar después.
             log_event(f"comparación {job_id}: no se pudo consultar SIS.TRANSACCIONES ({type(error).__name__})")
         pairs = attach_item_decisions(pairs)
         attach_decision_audit(pairs)
@@ -1311,7 +1325,7 @@ def run_items_compare(job_id, tipo, threshold, expected_rows, output_dir, creden
         message = str(exc) if isinstance(exc, ValueError) else "No se pudo completar la comparación de descripciones."
         log_event(f"comparación {job_id} interrumpida: {type(exc).__name__}")
         if persisted:
-            # Los resultados ya están guardados como corrida completada: se
+            # Los resultados ya están guardados como comparación completada: se
             # descarta la copia en memoria y el estado se lee desde SQLite.
             with items_jobs_lock:
                 items_compare_jobs.pop(job_id, None)
@@ -1504,7 +1518,7 @@ class Handler(BaseHTTPRequestHandler):
                 can_manage = username.casefold() == COMPARISON_RUNNER_USER
                 self.send_json(200, {"runs": comparison_run_list(username, can_manage)})
             except sqlite3.Error:
-                self.send_json(503, {"error": "No se pudo leer el historial de corridas."})
+                self.send_json(503, {"error": "No se pudo leer el historial de comparaciones."})
             return
         if path == "/api/v1/session":
             can_manage = request_context.username.casefold() == COMPARISON_RUNNER_USER
@@ -1530,10 +1544,15 @@ class Handler(BaseHTTPRequestHandler):
                 self.send_json(400, {"error": "El grupo solicitado no es válido."})
                 return
             section = query.get("section", [""])[0]
+            subsection = query.get("subsection", [""])[0]
             if not re.fullmatch(r"(mixed|[0-9A-Za-z]{1,6})?", section):
                 self.send_json(400, {"error": "La sección solicitada no es válida."})
                 return
-            self.items_compare_groups(groups_match.group(1), page, decision_filter, search, focus_group or None, section)
+            # La subsección solo tiene sentido dentro de una sección concreta.
+            if not re.fullmatch(r"([0-9A-Za-z]{1,6})?", subsection) or (subsection and section in ("", "mixed")):
+                self.send_json(400, {"error": "La subsección solicitada no es válida."})
+                return
+            self.items_compare_groups(groups_match.group(1), page, decision_filter, search, focus_group or None, section, subsection)
             return
         blocking_match = re.fullmatch(r"/api/v1/items/compare/([0-9a-f]{32})/blocking-report", path)
         if blocking_match:
@@ -1564,7 +1583,7 @@ class Handler(BaseHTTPRequestHandler):
                 return
             contents = group_merge_plan_workbook(merge_plan_match.group(1), request_context.credentials, request_context.username)
             if contents is None:
-                self.send_json(404, {"error": "La corrida no está disponible."})
+                self.send_json(404, {"error": "La comparación no está disponible."})
                 return
             self.send_response(200)
             self.send_header("Content-Type", "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")
@@ -1624,7 +1643,7 @@ class Handler(BaseHTTPRequestHandler):
 
     def items_compare_status(self, job_id, page=1, filters=None):
         if comparison_run_state(job_id) in (None, "deleted"):
-            self.send_json(404, {"error": "La corrida no existe o fue retirada del historial."})
+            self.send_json(404, {"error": "La comparación no existe o fue retirada del historial."})
             return
         with items_jobs_lock:
             job = items_compare_jobs.get(job_id)
@@ -1676,13 +1695,13 @@ class Handler(BaseHTTPRequestHandler):
                 })
         self.send_json(200, response)
 
-    def items_compare_groups(self, run_id, page=1, decision_filter="pending", search="", focus_group=None, section=""):
+    def items_compare_groups(self, run_id, page=1, decision_filter="pending", search="", focus_group=None, section="", subsection=""):
         if comparison_run_state(run_id) in (None, "deleted"):
-            self.send_json(404, {"error": "La corrida no existe o fue retirada del historial."})
+            self.send_json(404, {"error": "La comparación no existe o fue retirada del historial."})
             return
         run = load_comparison_run(run_id)
         if run is None or run.get("state") != "completed":
-            self.send_json(404, {"error": "La corrida no está lista para revisar grupos."})
+            self.send_json(404, {"error": "La comparación no está lista para revisar grupos."})
             return
         groups = build_comparison_groups(run_id, run["results"], run.get("auto_same_threshold", 94))
         attach_group_decisions(run_id, groups)
@@ -1692,6 +1711,7 @@ class Handler(BaseHTTPRequestHandler):
                 annotate_item_sections(member["item"], names)
             group["sections"] = sorted({section_codes(member["pk"])[0] for member in group["members"]})
             group["mixed_sections"] = len(group["sections"]) > 1
+            group["subsections"] = sorted({"/".join(section_codes(member["pk"])) for member in group["members"]})
         username = request_context.username
         can_manage = username.casefold() == COMPARISON_RUNNER_USER
         # Un grupo concreto se devuelve sin importar el filtro ni la búsqueda:
@@ -1713,7 +1733,14 @@ class Handler(BaseHTTPRequestHandler):
             # puede reabrir decisiones guardadas o cambiar un maestro ya elegido.
             group["can_review"] = True
             group["can_reopen"] = can_manage
-            in_section = (focus_group or not section or (group["mixed_sections"] if section == "mixed" else section in group["sections"]))
+            if focus_group or not section:
+                in_section = True
+            elif section == "mixed":
+                in_section = group["mixed_sections"]
+            elif subsection:
+                in_section = f"{section}/{subsection}" in group["subsections"]
+            else:
+                in_section = section in group["sections"]
             if in_section and group_matches_search(group, search_terms):
                 visible.append(group)
         has_confirmed_selection = lambda group: bool(group.get("subgroups"))
@@ -1728,7 +1755,7 @@ class Handler(BaseHTTPRequestHandler):
         if focus_group:
             filtered = [group for group in visible if group["id"] == focus_group]
             if not filtered:
-                self.send_json(404, {"error": "El grupo ya no forma parte de esta corrida."})
+                self.send_json(404, {"error": "El grupo ya no forma parte de esta comparación."})
                 return
         elif decision_filter == "pending":
             filtered = [group for group in visible if has_pending_members(group)]
@@ -1762,7 +1789,7 @@ class Handler(BaseHTTPRequestHandler):
             "group_skip": counts["skip"],
             "subgroup_total": sum(len(group.get("subgroups", [])) for group in visible),
             "search": search, "group_count_all": len(groups),
-            # Avance de toda la corrida, sin importar filtro ni búsqueda.
+            # Avance de toda la comparación, sin importar filtro ni búsqueda.
             "progress": {
                 "groups_total": len(groups),
                 "groups_pending": sum(1 for group in groups if group.get("pending_keys")),
@@ -1772,9 +1799,12 @@ class Handler(BaseHTTPRequestHandler):
             },
             "transactions_checked_at": checked_at, "transactions_checked_by": checked_by,
             "section": section,
-            # Avance por sección de toda la corrida; un grupo entre secciones
+            # Avance por sección de toda la comparación; un grupo entre secciones
             # cuenta en cada una de las secciones que toca.
             "sections": section_progress(groups, names),
+            "subsection": subsection,
+            # Subsecciones de la sección elegida, con su avance en toda la comparación.
+            "subsections": subsection_progress(groups, names, section) if section and section != "mixed" else [],
             "mixed_sections": {
                 "groups_total": sum(1 for group in groups if group["mixed_sections"]),
                 "groups_pending": sum(1 for group in groups if group["mixed_sections"] and group.get("pending_keys")),
@@ -1787,7 +1817,7 @@ class Handler(BaseHTTPRequestHandler):
             return
         run = load_comparison_run(run_id)
         if run is None or run.get("state") != "completed":
-            self.send_json(404, {"error": "La corrida no está disponible."})
+            self.send_json(404, {"error": "La comparación no está disponible."})
             return
         if not transactions_snapshot_lock.acquire(blocking=False):
             self.send_json(409, {"error": "Ya hay una consulta de transacciones en curso."})
@@ -1803,7 +1833,7 @@ class Handler(BaseHTTPRequestHandler):
 
     def save_items_compare_group_decision(self, run_id, payload):
         if comparison_run_state(run_id) != "completed":
-            self.send_json(404, {"error": "La corrida no está disponible para guardar grupos."})
+            self.send_json(404, {"error": "La comparación no está disponible para guardar grupos."})
             return
         group_id, decision = payload.get("group_id"), payload.get("decision")
         canonical_pk = payload.get("canonical_pk")
@@ -1813,12 +1843,12 @@ class Handler(BaseHTTPRequestHandler):
             return
         run = load_comparison_run(run_id)
         if run is None:
-            self.send_json(404, {"error": "No se encontró la corrida."})
+            self.send_json(404, {"error": "No se encontró la comparación."})
             return
         groups = build_comparison_groups(run_id, run["results"], run.get("auto_same_threshold", 94))
         group = next((candidate for candidate in groups if candidate["id"] == group_id), None)
         if group is None:
-            self.send_json(404, {"error": "El grupo ya no coincide con los candidatos de la corrida."})
+            self.send_json(404, {"error": "El grupo ya no coincide con los candidatos de la comparación."})
             return
         username = request_context.username
         is_admin = username.casefold() == COMPARISON_RUNNER_USER
@@ -1973,7 +2003,7 @@ class Handler(BaseHTTPRequestHandler):
                 items_compare_jobs.pop(job_id, None)
                 items_compare_running = False
                 shutil.rmtree(output_dir, ignore_errors=True)
-                self.send_json(500, {"error": "No se pudo guardar la corrida en SQLite."})
+                self.send_json(500, {"error": "No se pudo guardar la comparación en SQLite."})
                 return
         worker = threading.Thread(
             target=run_items_compare,
@@ -1998,7 +2028,7 @@ class Handler(BaseHTTPRequestHandler):
             self.send_json(400, {"error": "El candidato seleccionado no es válido."})
             return
         if comparison_run_state(job_id) != "completed":
-            self.send_json(404, {"error": "La corrida no está disponible para registrar decisiones."})
+            self.send_json(404, {"error": "La comparación no está disponible para registrar decisiones."})
             return
         with items_jobs_lock:
             job = items_compare_jobs.get(job_id)
@@ -2115,14 +2145,14 @@ class Handler(BaseHTTPRequestHandler):
                 self.send_json(400, {"error": "Acción de presencia no válida."})
                 return
             if comparison_run_state(presence_match.group(1)) != "completed":
-                self.send_json(404, {"error": "La corrida no está disponible."})
+                self.send_json(404, {"error": "La comparación no está disponible."})
                 return
             others = update_group_presence(presence_match.group(1), presence_match.group(2), request_context.username, action)
             self.send_json(200, {"others": others})
             return
         if route == "/api/v1/items/compare":
             if request_context.username.casefold() != COMPARISON_RUNNER_USER:
-                self.send_json(403, {"error": "Solo la cuenta responsable puede crear corridas de comparación."})
+                self.send_json(403, {"error": "Solo la cuenta responsable puede crear comparaciones."})
                 return
             tipo = payload.get("tipo")
             threshold = payload.get("threshold", 85)
@@ -2153,14 +2183,14 @@ class Handler(BaseHTTPRequestHandler):
             self.send_json(401, {"error": "Inicia sesión con tu usuario Oracle."})
             return
         if session["username"].casefold() != COMPARISON_RUNNER_USER:
-            self.send_json(403, {"error": "Solo Christian Ruiz puede retirar corridas del historial."})
+            self.send_json(403, {"error": "Solo Christian Ruiz puede retirar comparaciones del historial."})
             return
         try:
             if not delete_comparison_run(match.group(1), session["username"]):
-                self.send_json(404, {"error": "La corrida no existe, no terminó o ya fue retirada."})
+                self.send_json(404, {"error": "La comparación no existe, no terminó o ya fue retirada."})
                 return
         except sqlite3.Error:
-            self.send_json(500, {"error": "No se pudo registrar el retiro de la corrida."})
+            self.send_json(500, {"error": "No se pudo registrar el retiro de la comparación."})
             return
         with items_jobs_lock:
             items_compare_jobs.pop(match.group(1), None)
