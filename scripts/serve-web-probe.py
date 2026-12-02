@@ -140,6 +140,10 @@ transactions_snapshot_lock = threading.Lock()
 # bloqueo, y se pierde al reiniciar sin consecuencias.
 group_presence = {}
 group_presence_lock = threading.Lock()
+# Nombres de SIS.SECCIONES y SIS.SUBSECCIONES: cambian muy poco, se guardan un rato.
+section_names_cache = {"loaded_at": 0.0, "sections": {}, "subsections": {}}
+section_names_lock = threading.Lock()
+SECTION_NAMES_TTL_SECONDS = 30 * 60
 PRESENCE_TTL_SECONDS = 90
 request_context = threading.local()
 sessions = {}
@@ -470,17 +474,64 @@ def group_presence_others(run_id, group_id, username):
                 if user != username.casefold() and now - entry["last_seen"] <= PRESENCE_TTL_SECONDS]
 
 
+def load_section_names(credentials=None):
+    """Nombres de secciones y subsecciones (solo lectura). Si Oracle no
+    responde se devuelve lo último conocido, aunque sea vacío."""
+    now = time.time()
+    with section_names_lock:
+        if now - section_names_cache["loaded_at"] < SECTION_NAMES_TTL_SECONDS and section_names_cache["sections"]:
+            return section_names_cache
+    try:
+        with oracle_connection(credentials) as connection:
+            with connection.cursor() as cursor:
+                sections = {str(code).strip(): (name or "").strip() for code, name in cursor.execute("SELECT CODIGO, NOMBRE FROM SIS.SECCIONES")}
+                subsections = {(str(section).strip(), str(code).strip()): (name or "").strip()
+                               for section, code, name in cursor.execute("SELECT SCC_CODIGO, CODIGO, NOMBRE FROM SIS.SUBSECCIONES")}
+        with section_names_lock:
+            section_names_cache.update({"loaded_at": now, "sections": sections, "subsections": subsections})
+    except Exception as error:
+        log_event(f"no se pudieron leer las secciones de SIS ({type(error).__name__})")
+    return section_names_cache
+
+
+def section_codes(item):
+    return str(item.get("SBS_SCC_CODIGO") or "").strip(), str(item.get("SBS_CODIGO") or "").strip()
+
+
+def section_label(item, names):
+    """Nombres de la sección y la subsección de un artículo."""
+    section, subsection = section_codes(item)
+    return names["sections"].get(section, ""), names["subsections"].get((section, subsection), "")
+
+
+def annotate_item_sections(item, names):
+    item["SECCION_NOMBRE"], item["SUBSECCION_NOMBRE"] = section_label(item, names)
+
+
 def group_matches_search(group, terms):
-    """True si cada término aparece en la descripción o la clave de algún
-    artículo del grupo. Sin términos, todos coinciden."""
+    """True si cada término aparece en la descripción, la clave o el nombre de
+    la sección o subsección de algún artículo del grupo. Sin términos, todos
+    coinciden."""
     if not terms:
         return True
     haystack = " ".join(
         normalize_item_description(member["item"].get("DESCRIPCION")) + " "
+        + normalize_item_description(member["item"].get("SECCION_NOMBRE")) + " "
+        + normalize_item_description(member["item"].get("SUBSECCION_NOMBRE")) + " "
         + " ".join(normalize_item_description(member["pk"].get(field)) for field in ITEM_PRIMARY_KEY_FIELDS)
         for member in group["members"]
     )
     return all(term in haystack for term in terms)
+
+
+def section_progress(groups, names):
+    stats = {}
+    for group in groups:
+        for code in group["sections"]:
+            entry = stats.setdefault(code, {"code": code, "name": names["sections"].get(code, ""), "groups_total": 0, "groups_pending": 0})
+            entry["groups_total"] += 1
+            entry["groups_pending"] += bool(group.get("pending_keys"))
+    return [stats[code] for code in sorted(stats)]
 
 
 def snapshot_item_transactions(run_id, tipo, credentials, username):
@@ -548,7 +599,7 @@ BLOCKING_SHEETS = (
     ("Sin movimiento reciente", "Tienen transacciones, pero la última es de hace más de {years} años.", "stale"),
     ("Inconsistentes", "Sin transacciones pero con stock: hay un error de datos que investigar antes de bloquear.", "inconsistent"),
 )
-BLOCKING_HEADERS = [*ITEM_PRIMARY_KEY_FIELDS, "DESCRIPCION", "UNIDAD", "ESTADO", "STOCK1", "STOCK2",
+BLOCKING_HEADERS = [*ITEM_PRIMARY_KEY_FIELDS, "DESCRIPCION", "SECCION", "SUBSECCION", "UNIDAD", "ESTADO", "STOCK1", "STOCK2",
                     "PRECIO_DE_VENTA", "COSTO_PROMEDIO", "FECHA_CREACION", "TRANSACCIONES", "ULTIMA_TRANSACCION",
                     "EN_GRUPO_SIMILARES", "ID_GRUPO", "SITUACION_EN_REVISION", "SUGERENCIA"]
 
@@ -600,6 +651,7 @@ def blocking_report_workbook(run_id, credentials):
             columns = [column[0] for column in cursor.description]
             items = [dict(zip(columns, row)) for row in cursor]
     review = item_review_status(run_id, run)
+    names = load_section_names(credentials)
     reference = datetime.strptime(checked_at[:10], "%Y-%m-%d").date()
     stale_limit = reference - timedelta(days=STALE_MOVEMENT_DAYS)
     rows_by_sheet = {key: [] for _title, _note, key in BLOCKING_SHEETS}
@@ -617,7 +669,7 @@ def blocking_report_workbook(run_id, credentials):
             continue
         in_review = review.get(key)
         created = item.get("FECHA_CREACION")
-        values = [*(item.get(field) for field in ITEM_PRIMARY_KEY_FIELDS), item.get("DESCRIPCION"), item.get("UNIDAD"),
+        values = [*(item.get(field) for field in ITEM_PRIMARY_KEY_FIELDS), item.get("DESCRIPCION"), *section_label(item, names), item.get("UNIDAD"),
                   item.get("ESTADO"), item.get("STOCK1"), item.get("STOCK2"), item.get("PRECIO_DE_VENTA"),
                   item.get("COSTO_PROMEDIO"), created.date() if isinstance(created, datetime) else created,
                   movement["count"], last, "SI" if in_review else "NO", (in_review or {}).get("group"),
@@ -645,7 +697,7 @@ def blocking_report_workbook(run_id, credentials):
     for column, width in {"A": 26, "B": 12, "C": 100}.items():
         summary.column_dimensions[column].width = width
     text_headers = {*ITEM_PRIMARY_KEY_FIELDS, "DESCRIPCION", "UNIDAD", "ESTADO", "ID_GRUPO"}
-    widths = {"DESCRIPCION": 46, "SITUACION_EN_REVISION": 30, "SUGERENCIA": 46, "ID_GRUPO": 26}
+    widths = {"DESCRIPCION": 46, "SECCION": 34, "SUBSECCION": 34, "SITUACION_EN_REVISION": 30, "SUGERENCIA": 46, "ID_GRUPO": 26}
     for title, note, key in BLOCKING_SHEETS:
         sheet = workbook.create_sheet(title)
         sheet.append([note.format(years=years)])
@@ -809,7 +861,28 @@ def attach_group_decisions(run_id, groups):
         group["audit_history"] = histories.get(group["id"], [])
 
 
-def group_merge_plan_workbook(run_id):
+def merge_plan_action(transactions, stock, uso):
+    """Sugerencia para la futura actualización de un artículo origen."""
+    if stock:
+        return "Trasladar el stock al maestro antes de dar de baja el origen"
+    if uso == "P":
+        return "Ya figura como USO=P: solo verificar"
+    if transactions is None:
+        return "Consultar transacciones antes de decidir"
+    if transactions == 0:
+        return "Dar de baja el origen: no tiene transacciones"
+    return "Decidir si se reasigna su historial al maestro; luego dar de baja el origen"
+
+
+def sql_key_tuple(pk):
+    """Clave lista para pegar en un IN (...) de Oracle: CODIGO es numérico."""
+    quote = lambda value: "'" + str(value if value is not None else "").replace("'", "''") + "'"
+    codigo = str(pk.get("CODIGO") if pk.get("CODIGO") is not None else "")
+    codigo = codigo if codigo.isdigit() else quote(codigo)
+    return f"({quote(pk.get('TIPO'))},{quote(pk.get('SBS_SCC_CODIGO'))},{quote(pk.get('SBS_CODIGO'))},{codigo})"
+
+
+def group_merge_plan_workbook(run_id, credentials=None, generated_by=None):
     from openpyxl import Workbook
     from openpyxl.styles import Alignment, Font, PatternFill
 
@@ -818,6 +891,20 @@ def group_merge_plan_workbook(run_id):
         return None
     groups = build_comparison_groups(run_id, run["results"], run.get("auto_same_threshold", 94))
     attach_group_decisions(run_id, groups)
+    # Uso y stock actuales de SIS.ITEMS (solo lectura). Si Oracle no responde,
+    # el plan se genera igual y esas columnas quedan vacías.
+    live, live_error = {}, None
+    try:
+        with oracle_connection(credentials) as connection:
+            with connection.cursor() as cursor:
+                cursor.arraysize = 5000
+                cursor.execute("SELECT TIPO, SBS_SCC_CODIGO, SBS_CODIGO, CODIGO, USO, STOCK1, STOCK2 FROM SIS.ITEMS WHERE TIPO = :tipo", tipo=run["tipo"])
+                for tipo, scc, sbs, codigo, uso, stock1, stock2 in cursor:
+                    key = item_pk_tuple({"TIPO": tipo, "SBS_SCC_CODIGO": scc, "SBS_CODIGO": sbs, "CODIGO": codigo})
+                    live[key] = {"uso": uso, "stock": (stock1 or 0) + (stock2 or 0)}
+    except Exception as error:
+        live_error = type(error).__name__
+        log_event(f"plan de empates {run_id}: no se pudo leer SIS.ITEMS ({live_error})")
     mapping_headers = [
         "TIPO_ORIGEN", "SBS_SCC_CODIGO_ORIGEN", "SBS_CODIGO_ORIGEN", "CODIGO_ORIGEN",
         "DESCRIPCION_ORIGEN", "TIPO_MAESTRO", "SBS_SCC_CODIGO_MAESTRO",
@@ -825,7 +912,13 @@ def group_merge_plan_workbook(run_id):
         "ID_CORRIDA", "ID_GRUPO", "ID_SUBGRUPO", "DECIDIDO_POR",
         "FECHA_DECISION", "PUNTAJE_SUBGRUPO",
         "TRANSACCIONES_ORIGEN", "TRANSACCIONES_MAESTRO", "TRANSACCIONES_CONSULTADAS_EL",
+        "STOCK_ORIGEN_ACTUAL", "USO_ORIGEN_ACTUAL", "ACCION_SUGERIDA",
+        "SECCION_ORIGEN", "SUBSECCION_ORIGEN", "SECCION_DEL_MAESTRO",
     ]
+    names = load_section_names(credentials)
+    block_headers = [*ITEM_PRIMARY_KEY_FIELDS, "DESCRIPCION", "SECCION", "SUBSECCION", "CLAVE_MAESTRO", "TRANSACCIONES", "STOCK_ACTUAL",
+                     "USO_ACTUAL", "ACCION_SUGERIDA", "TUPLA_SQL"]
+    skipped_headers = [*ITEM_PRIMARY_KEY_FIELDS, "DESCRIPCION", "SECCION", "SUBSECCION", "MARCADO_POR", "FECHA_DECISION", "ID_GRUPO", "ID_CORRIDA"]
     checked_at, _checked_by, transaction_counts = load_item_transactions(run_id)
 
     def transaction_total(pk):
@@ -835,8 +928,13 @@ def group_merge_plan_workbook(run_id):
         "ARTICULOS_CONFIRMADOS", "ARTICULOS_DEL_SUBGRUPO",
         "DECIDIDO_POR", "FECHA_DECISION", "ID_CORRIDA", "ID_GRUPO", "ID_SUBGRUPO",
     ]
-    mapping_rows, pending_rows = [], []
+    mapping_rows, pending_rows, block_rows, skipped_rows = [], [], [], []
     for group in groups:
+        items_by_key = {item_pk_tuple(member["pk"]): member["item"] for member in group["members"]}
+        for skipped in group.get("skipped_members", []):
+            item = items_by_key.get(item_pk_tuple(skipped["pk"]), {})
+            skipped_rows.append([*(skipped["pk"].get(field) for field in ITEM_PRIMARY_KEY_FIELDS), item.get("DESCRIPCION"),
+                                 *section_label(skipped["pk"], names), skipped.get("saved_by"), skipped.get("saved_at"), group["id"], run_id])
         for review in group.get("subgroups", []):
             if review.get("decision") != "unify":
                 continue
@@ -865,25 +963,41 @@ def group_merge_plan_workbook(run_id):
                 if item_pk_tuple(member["pk"]) == canonical_tuple:
                     continue
                 source = member["item"]
+                origin_live = live.get(item_pk_tuple(member["pk"]), {})
+                origin_transactions = transaction_total(member["pk"])
+                action = merge_plan_action(origin_transactions, origin_live.get("stock"), origin_live.get("uso"))
+                block_rows.append([*(member["pk"].get(field) for field in ITEM_PRIMARY_KEY_FIELDS), source.get("DESCRIPCION"),
+                                   *section_label(member["pk"], names), "/".join(str(canonical_member["pk"].get(field) or "") for field in ITEM_PRIMARY_KEY_FIELDS),
+                                   origin_transactions, origin_live.get("stock"), origin_live.get("uso"), action,
+                                   sql_key_tuple(member["pk"])])
                 values = list(source.get(field) for field in ITEM_PRIMARY_KEY_FIELDS)
                 values.append(source.get("DESCRIPCION"))
                 values.extend(canonical.get(field) for field in ITEM_PRIMARY_KEY_FIELDS)
                 values.extend([canonical.get("DESCRIPCION"), "EMPATAR CON MAESTRO", run_id, group["id"], review["id"],
                                review.get("saved_by"), review.get("saved_at"), subgroup_score,
-                               transaction_total(member["pk"]), transaction_total(canonical_member["pk"]), checked_at])
+                               origin_transactions, transaction_total(canonical_member["pk"]), checked_at,
+                               origin_live.get("stock"), origin_live.get("uso"), action,
+                               *section_label(member["pk"], names), section_label(canonical_member["pk"], names)[0]])
                 mapping_rows.append(values)
 
     workbook = Workbook()
-    mapping_sheet = workbook.active
-    mapping_sheet.title = "Empates a realizar"
+    summary = workbook.active
+    summary.title = "Resumen"
+    mapping_sheet = workbook.create_sheet("Empates a realizar")
+    block_sheet = workbook.create_sheet("Claves a dar de baja")
     pending_sheet = workbook.create_sheet("Pendientes de maestro")
+    skipped_sheet = workbook.create_sheet("No empatables")
     header_fill = PatternFill("solid", fgColor="1F4E78")
     title_fill = PatternFill("solid", fgColor="176B55")
     for sheet, title, instruction, headers, rows in (
         (mapping_sheet, "PLAN DE EMPATES · REQUIERE REVISIÓN TÉCNICA",
          "Cada fila indica qué artículo origen se debe asociar a la clave del maestro. Este reporte no ejecuta cambios en Oracle.", mapping_headers, mapping_rows),
+        (block_sheet, "CLAVES DE ARTÍCULOS ORIGEN A DAR DE BAJA",
+         "Una fila por artículo origen. TUPLA_SQL se puede pegar en un IN (...) sobre (TIPO, SBS_SCC_CODIGO, SBS_CODIGO, CODIGO). Revisar stock y transacciones antes de actualizar.", block_headers, block_rows),
         (pending_sheet, "SUBGRUPOS PENDIENTES DE ARTÍCULO MAESTRO",
          "Confirma el artículo que se conservará en cada subgrupo antes de preparar todos los empates.", pending_headers, pending_rows),
+        (skipped_sheet, "ARTÍCULOS MARCADOS COMO NO EMPATABLES",
+         "Artículos que una persona revisó y decidió no empatar con los demás de su grupo. No se deben dar de baja por este motivo.", skipped_headers, skipped_rows),
     ):
         sheet.sheet_view.showGridLines = False
         sheet.append([title])
@@ -914,7 +1028,7 @@ def group_merge_plan_workbook(run_id):
                 if header.endswith("_MAESTRO") and not header.startswith("TRANSACCIONES"):
                     cell.fill = PatternFill("solid", fgColor="EAF6EF")
                 text_columns = {*(f"{field}_{side}" for field in ITEM_PRIMARY_KEY_FIELDS for side in ("ORIGEN", "MAESTRO")),
-                                "ID_CORRIDA", "ID_GRUPO", "ID_SUBGRUPO"}
+                                *ITEM_PRIMARY_KEY_FIELDS, "ID_CORRIDA", "ID_GRUPO", "ID_SUBGRUPO", "CLAVE_MAESTRO", "TUPLA_SQL"}
                 if header in text_columns and value is not None:
                     cell.value = str(value)
                     cell.number_format = "@"
@@ -925,11 +1039,46 @@ def group_merge_plan_workbook(run_id):
             sheet.row_dimensions[row_index].height = min(120, max(34, 15 * ((long_text + 89) // 90)))
         sheet.freeze_panes = "A4"
         sheet.auto_filter.ref = f"A3:{excel_column(len(headers))}{max(3, sheet.max_row)}"
-    widths = {"DESCRIPCION": 42, "ARTICULOS_DEL_SUBGRUPO": 90, "ID_CORRIDA": 35, "ACCION": 24}
-    for sheet, headers in ((mapping_sheet, mapping_headers), (pending_sheet, pending_headers)):
+    widths = {"DESCRIPCION": 42, "SECCION": 34, "SUBSECCION": 34, "ARTICULOS_DEL_SUBGRUPO": 90, "ID_CORRIDA": 35, "ACCION_SUGERIDA": 50, "ACCION": 24, "TUPLA_SQL": 26}
+    for sheet, headers in ((mapping_sheet, mapping_headers), (block_sheet, block_headers), (pending_sheet, pending_headers), (skipped_sheet, skipped_headers)):
         for column_index, header in enumerate(headers, 1):
             width = next((value for prefix, value in widths.items() if header.startswith(prefix)), max(14, min(27, len(header) + 4)))
             sheet.column_dimensions[excel_column(column_index)].width = width
+    no_transactions = sum(1 for row in block_rows if row[block_headers.index("TRANSACCIONES")] == 0)
+    with_stock = sum(1 for row in block_rows if row[block_headers.index("STOCK_ACTUAL")])
+    already_passive = sum(1 for row in block_rows if row[block_headers.index("USO_ACTUAL")] == "P")
+    summary.sheet_view.showGridLines = False
+    summary_rows = [
+        [f"PLAN DE EMPATES · SIS.ITEMS TIPO {run['tipo']}"],
+        ["Reporte de apoyo para preparar la actualización en Oracle. No ejecuta cambios."],
+        [],
+        ["Corrida", run_id],
+        ["Generado el", time.strftime("%Y-%m-%d %H:%M:%S")],
+        ["Generado por", generated_by or ""],
+        ["Transacciones consultadas el", checked_at[:10] if checked_at else "Sin consultar"],
+        ["Uso y stock de SIS.ITEMS", "Leídos al generar el reporte" if not live_error else "No disponibles: no se pudo leer SIS.ITEMS"],
+        [],
+        ["Artículos origen a empatar", len(block_rows)],
+        ["  · sin transacciones", no_transactions],
+        ["  · con stock actual", with_stock],
+        ["  · ya con USO = P", already_passive],
+        ["Subgrupos pendientes de maestro", len(pending_rows)],
+        ["Artículos marcados como no empatables", len(skipped_rows)],
+        [],
+        ["Nota", "USO = A / P se interpreta como activo / pasivo a partir de los datos; confirmar con el administrador de SIS antes de usarlo para dar de baja."],
+    ]
+    for row in summary_rows:
+        summary.append(row)
+        for cell in summary[summary.max_row]:
+            force_text_cell(cell)
+    summary["A1"].font = Font(bold=True, size=15, color="FFFFFF")
+    summary["A1"].fill = title_fill
+    summary.merge_cells("A1:B1")
+    summary["A2"].font = Font(italic=True, color="365854")
+    for row in summary.iter_rows(min_row=4):
+        row[0].font = Font(bold=True, color="17393C")
+    summary.column_dimensions["A"].width = 40
+    summary.column_dimensions["B"].width = 100
     mapping_sheet.page_setup.orientation = "landscape"
     pending_sheet.page_setup.orientation = "landscape"
     pending_sheet.page_setup.fitToWidth = 1
@@ -1380,7 +1529,11 @@ class Handler(BaseHTTPRequestHandler):
             if focus_group and not re.fullmatch(r"[0-9a-f]{24}", focus_group):
                 self.send_json(400, {"error": "El grupo solicitado no es válido."})
                 return
-            self.items_compare_groups(groups_match.group(1), page, decision_filter, search, focus_group or None)
+            section = query.get("section", [""])[0]
+            if not re.fullmatch(r"(mixed|[0-9A-Za-z]{1,6})?", section):
+                self.send_json(400, {"error": "La sección solicitada no es válida."})
+                return
+            self.items_compare_groups(groups_match.group(1), page, decision_filter, search, focus_group or None, section)
             return
         blocking_match = re.fullmatch(r"/api/v1/items/compare/([0-9a-f]{32})/blocking-report", path)
         if blocking_match:
@@ -1409,7 +1562,7 @@ class Handler(BaseHTTPRequestHandler):
             if request_context.username.casefold() != COMPARISON_RUNNER_USER:
                 self.send_json(403, {"error": "Solo la cuenta responsable puede descargar el plan de empates."})
                 return
-            contents = group_merge_plan_workbook(merge_plan_match.group(1))
+            contents = group_merge_plan_workbook(merge_plan_match.group(1), request_context.credentials, request_context.username)
             if contents is None:
                 self.send_json(404, {"error": "La corrida no está disponible."})
                 return
@@ -1523,7 +1676,7 @@ class Handler(BaseHTTPRequestHandler):
                 })
         self.send_json(200, response)
 
-    def items_compare_groups(self, run_id, page=1, decision_filter="pending", search="", focus_group=None):
+    def items_compare_groups(self, run_id, page=1, decision_filter="pending", search="", focus_group=None, section=""):
         if comparison_run_state(run_id) in (None, "deleted"):
             self.send_json(404, {"error": "La corrida no existe o fue retirada del historial."})
             return
@@ -1533,6 +1686,12 @@ class Handler(BaseHTTPRequestHandler):
             return
         groups = build_comparison_groups(run_id, run["results"], run.get("auto_same_threshold", 94))
         attach_group_decisions(run_id, groups)
+        names = load_section_names(request_context.credentials)
+        for group in groups:
+            for member in group["members"]:
+                annotate_item_sections(member["item"], names)
+            group["sections"] = sorted({section_codes(member["pk"])[0] for member in group["members"]})
+            group["mixed_sections"] = len(group["sections"]) > 1
         username = request_context.username
         can_manage = username.casefold() == COMPARISON_RUNNER_USER
         # Un grupo concreto se devuelve sin importar el filtro ni la búsqueda:
@@ -1554,7 +1713,8 @@ class Handler(BaseHTTPRequestHandler):
             # puede reabrir decisiones guardadas o cambiar un maestro ya elegido.
             group["can_review"] = True
             group["can_reopen"] = can_manage
-            if group_matches_search(group, search_terms):
+            in_section = (focus_group or not section or (group["mixed_sections"] if section == "mixed" else section in group["sections"]))
+            if in_section and group_matches_search(group, search_terms):
                 visible.append(group)
         has_confirmed_selection = lambda group: bool(group.get("subgroups"))
         has_pending_members = lambda group: bool(group.get("pending_keys"))
@@ -1611,6 +1771,14 @@ class Handler(BaseHTTPRequestHandler):
                                                 if not subgroup.get("canonical_pk")),
             },
             "transactions_checked_at": checked_at, "transactions_checked_by": checked_by,
+            "section": section,
+            # Avance por sección de toda la corrida; un grupo entre secciones
+            # cuenta en cada una de las secciones que toca.
+            "sections": section_progress(groups, names),
+            "mixed_sections": {
+                "groups_total": sum(1 for group in groups if group["mixed_sections"]),
+                "groups_pending": sum(1 for group in groups if group["mixed_sections"] and group.get("pending_keys")),
+            },
         })
 
     def refresh_item_transactions(self, run_id):
