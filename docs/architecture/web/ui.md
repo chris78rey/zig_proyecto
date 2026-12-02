@@ -48,6 +48,20 @@ auditoría. Solo el administrador (`ITEMS_COMPARE_RUNNER_USER`) puede reabrir
 subgrupos, reactivar artículos marcados «No empatar» o cambiar un maestro ya
 elegido; el servidor verifica estas reglas al guardar. Las asignaciones de
 corridas anteriores se conservan en SQLite como historial, pero ya no se usan.
+Sobre la lista hay un indicador de avance de toda la corrida: «Faltan X de Y
+grupos por revisar», con barra de progreso, porcentaje, artículos pendientes y
+subgrupos confirmados que aún no tienen maestro. Un grupo cuenta como revisado
+cuando ningún artículo queda pendiente (todos están en un subgrupo confirmado o
+marcados como no empatables). No depende de la búsqueda ni del filtro, y sigue
+visible dentro de un grupo.
+
+Dentro de un grupo, «Marcar grupo como no empatable» marca de una vez todos los
+artículos pendientes como distintos entre sí; «No empatar» hace lo mismo con
+un solo artículo. Ambas acciones abren un modal con los artículos afectados y
+el aviso de que la decisión se guardará a nombre del usuario Oracle de la
+sesión, con fecha y hora, y que solo el administrador podrá revertirla. Nada se
+guarda hasta pulsar «Sí, guardar a mi nombre»; «Cancelar» o Escape no guardan.
+
 Al añadir un artículo a un subgrupo en formación, su tarjeta no sale de la
 cuadrícula: deja un hueco del mismo tamaño con «Añadido al subgrupo» y un botón
 «Devolver aquí». Así los demás artículos no se desplazan y un segundo clic no
@@ -95,6 +109,20 @@ agrupado por artículo para el `TIPO` de la corrida) y guarda el resultado en
 SQLite con fecha y responsable. El reporte de empates incluye las transacciones
 del origen y del maestro y la fecha de la consulta. Si la consulta falla al
 crear la corrida, esta se completa igual y las tarjetas no muestran el dato.
+
+El administrador puede descargar «Candidatos a bloqueo», un Excel que cubre
+todos los artículos del `TIPO` de la corrida, no solo los de los grupos. Lee
+`SIS.ITEMS` en el momento y usa la foto de transacciones, que ahora guarda todo
+el tipo; si la foto es anterior a este cambio, pide volver a consultarla. Tiene
+una hoja de resumen y cinco hojas, y un artículo puede aparecer en varias:
+sin transacciones y con valor cero (precio de venta o costo promedio en 0 o
+vacío), solo sin transacciones, solo valor cero, sin movimiento reciente (la
+última transacción tiene más de 2 años, `STALE_MOVEMENT_DAYS`) e inconsistentes
+(sin transacciones pero con stock). Cada fila trae la fecha de creación, las
+transacciones, si el artículo está en un grupo de similares y su situación en la
+revisión, y una sugerencia; por ejemplo, el maestro elegido nunca se sugiere
+bloquear y lo que sigue pendiente en un grupo se manda primero a revisar allí.
+El reporte no modifica Oracle.
 
 La página usa `GET /api/v1/items/types` para cargar los valores distintos de
 `TIPO` y su cantidad. Las rutas que atiende el servidor están en

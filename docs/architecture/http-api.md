@@ -22,13 +22,16 @@ comparar descripciones de `SIS.ITEMS`, y solo responde estas rutas:
   `GET /api/v1/items/compare/{id}`, `DELETE /api/v1/items/compare/runs/{id}`.
 - `GET /api/v1/items/compare/{id}/groups` (admite `q` para buscar por
   descripción, código o sección, y `group` para pedir un solo grupo sin
-  importar filtro ni búsqueda; cada grupo trae `in_use_by`),
+  importar filtro ni búsqueda; cada grupo trae `in_use_by` y la respuesta
+  trae `progress` con el avance de toda la corrida),
   `POST /api/v1/items/compare/{id}/groups/{grupo}/presence` con
   `{"action":"enter"|"heartbeat"|"leave"}`, que devuelve quién más está en
   el grupo,
   `POST /api/v1/items/compare/{id}/groups/decisions`,
   `POST /api/v1/items/compare/{id}/decisions`.
-- `GET /api/v1/items/compare/{id}/merge-plan` (solo el administrador).
+- `GET /api/v1/items/compare/{id}/merge-plan` y
+  `GET /api/v1/items/compare/{id}/blocking-report` (solo el administrador; el
+  segundo responde `409` si falta la foto de transacciones del tipo).
 - `POST /api/v1/items/compare/{id}/transactions` (solo la cuenta responsable):
   cuenta en `SIS.TRANSACCIONES` los movimientos de cada artículo de la corrida
   y guarda esa foto en SQLite.

@@ -79,6 +79,7 @@
             <div><strong>Herramientas del administrador</strong><p>Cualquier usuario Oracle puede revisar y empatar; cada decisión queda registrada con su autor. Solo el administrador puede reabrir decisiones guardadas.</p></div>
             <div class="assignment-downloads">
               <a id="merge-plan-template" class="download-link" download>Descargar reporte de empates</a>
+              <button id="blocking-report" type="button" class="download-link transactions-refresh" title="Excel con los artículos de todo el tipo sin transacciones, con precio o costo en 0, sin movimiento reciente o con stock sin transacciones. No modifica Oracle.">Descargar candidatos a bloqueo</button>
               <button id="transactions-refresh" type="button" class="download-link transactions-refresh" title="Cuenta en SIS.TRANSACCIONES los movimientos de cada artículo de la corrida y guarda los valores de este momento. No modifica Oracle.">Consultar transacciones</button>
             </div>
           </section>
@@ -150,6 +151,64 @@
       focusPresence.hidden = true;
       focusBar.append(focusBack, text("span", "group-focus-hint", "Estás trabajando en un solo grupo; los demás quedan ocultos hasta que vuelvas a la lista."), focusPresence);
       groupsList.before(focusBar);
+      // Confirmación de decisiones "no empatar": informa que se firman con el
+      // usuario Oracle de la sesión y que solo el administrador las revierte.
+      const skipDialog = document.createElement("dialog");
+      skipDialog.className = "decision-dialog";
+      skipDialog.innerHTML = `<form method="dialog">
+          <h3></h3><p class="decision-dialog-intro"></p><ul class="decision-dialog-items"></ul>
+          <p class="decision-dialog-signature"></p>
+          <div class="decision-dialog-actions"><button value="cancel" type="submit" class="decision-dialog-cancel">Cancelar</button><button value="confirm" type="submit" class="decision-dialog-confirm">Sí, guardar a mi nombre</button></div>
+        </form>`;
+      document.body.append(skipDialog);
+      const confirmSkip = (title, intro, members) => new Promise(resolve => {
+        skipDialog.querySelector("h3").textContent = title;
+        skipDialog.querySelector(".decision-dialog-intro").textContent = intro;
+        const list = skipDialog.querySelector(".decision-dialog-items");
+        list.replaceChildren(...members.map(member => text("li", "", `${member.item.DESCRIPCION || "Sin descripción"} · ${pkFields.map(field => member.pk[field] ?? "").join("/")}`)));
+        const signature = skipDialog.querySelector(".decision-dialog-signature");
+        const now = new Date();
+        signature.replaceChildren("Se guardará a nombre de ", text("strong", "", sessionUsername || "tu usuario Oracle"),
+          ` el ${now.toLocaleDateString("es-EC")} a las ${now.toLocaleTimeString("es-EC", { hour: "2-digit", minute: "2-digit" })} y quedará en el historial del grupo. Solo el administrador podrá revertirlo.`);
+        skipDialog.returnValue = "cancel";
+        skipDialog.addEventListener("close", () => resolve(skipDialog.returnValue === "confirm"), { once: true });
+        skipDialog.showModal();
+        skipDialog.querySelector(".decision-dialog-cancel").focus();
+      });
+      const saveSkip = async (group, members) => {
+        const response = await fetch(`/api/v1/items/compare/${currentJobId}/groups/decisions`, {
+          method: "POST", headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ group_id: group.id, decision: "skip", member_pks: members.map(member => member.pk) }),
+        });
+        const body = await response.json();
+        if (!response.ok) throw new Error(body.error || "No se pudo guardar la decisión.");
+        return body;
+      };
+      // Avance de la corrida completa; sigue visible dentro de un grupo.
+      const progressPanel = document.createElement("section");
+      progressPanel.className = "review-progress";
+      progressPanel.hidden = true;
+      const progressText = text("p", "review-progress-text", "");
+      const progressBar = document.createElement("progress");
+      progressBar.className = "review-progress-bar";
+      const progressDetail = text("p", "review-progress-detail", "");
+      progressPanel.append(progressText, progressBar, progressDetail);
+      groupSummary.before(progressPanel);
+      const showProgress = progress => {
+        if (!progress) return;
+        const done = progress.groups_total - progress.groups_pending;
+        progressPanel.hidden = false;
+        progressPanel.classList.toggle("review-progress-done", progress.groups_pending === 0);
+        progressText.textContent = progress.groups_pending === 0
+          ? `Todos los grupos están revisados (${number(progress.groups_total)} de ${number(progress.groups_total)}).`
+          : `Faltan ${number(progress.groups_pending)} de ${number(progress.groups_total)} grupos por revisar`;
+        progressBar.max = Math.max(progress.groups_total, 1);
+        progressBar.value = done;
+        const percent = progress.groups_total ? Math.floor(done * 100 / progress.groups_total) : 100;
+        const parts = [`${percent} % completado`, `${number(progress.items_pending)} artículos pendientes`];
+        if (progress.subgroups_without_master) parts.push(`${number(progress.subgroups_without_master)} subgrupos confirmados sin maestro`);
+        progressDetail.textContent = parts.join(" · ");
+      };
       const formatSince = value => new Date(value).toLocaleTimeString("es-EC", { hour: "2-digit", minute: "2-digit" });
       const presenceText = (others, prefix) => `${prefix} ${others.map(other => `${other.username} (desde las ${formatSince(other.since)})`).join(", ")}.`;
       const showPresence = others => {
@@ -238,6 +297,7 @@
       let currentAutoSameThreshold = 94;
       const reviewMode = location.pathname === "/items/review";
       let canDeleteRuns = false;
+      let sessionUsername = "";
       let currentJobId = null;
       let currentPage = 1;
       let totalPages = 1;
@@ -519,11 +579,11 @@
             skip.disabled = !canReview;
             skip.title = "Excluir este artículo de este grupo. La acción queda auditada y se puede reactivar.";
             skip.addEventListener("click", async () => {
+              if (!await confirmSkip("Marcar como no empatable", "Este artículo no se empatará con los demás del grupo:", [member])) return;
               skip.disabled = true;
               try {
-                const response = await fetch(`/api/v1/items/compare/${currentJobId}/groups/decisions`, { method:"POST", headers:{"Content-Type":"application/json"}, body:JSON.stringify({group_id:group.id,decision:"skip",member_pks:[member.pk]}) });
-                const body = await response.json(); if (!response.ok) throw new Error(body.error || "No se pudo marcar el artículo.");
-                groupFeedback.textContent = `Artículo marcado como “No empatar” por ${body.saved_by}. Quedó registrado en la auditoría.`; groupFeedback.hidden = false; await loadGroups(currentGroupPage);
+                const body = await saveSkip(group, [member]);
+                groupFeedback.textContent = `Artículo marcado como no empatable por ${body.saved_by}. Quedó registrado en la auditoría.`; groupFeedback.hidden = false; await loadGroups(currentGroupPage);
               } catch(error) { groupFeedback.textContent = error.message; groupFeedback.hidden = false; skip.disabled = false; }
             });
             entry.append(skip);
@@ -618,7 +678,27 @@
             feedback.textContent = error.message;
           } finally { save.disabled = false; }
         });
-        controls.append(save, feedback); card.append(controls);
+        const pendingMembers = group.members.filter(member => (group.pending_keys || []).some(pk => pkFields.every(field => String(pk[field] ?? "") === String(member.pk[field] ?? ""))));
+        const skipGroup = document.createElement("button");
+        skipGroup.type = "button";
+        skipGroup.className = "group-skip-all";
+        skipGroup.textContent = pendingMembers.length === group.members.length
+          ? "Marcar grupo como no empatable"
+          : `Marcar los ${pendingMembers.length} pendientes como no empatables`;
+        skipGroup.title = "Indica que los artículos pendientes de este grupo son distintos entre sí y no se deben empatar.";
+        skipGroup.addEventListener("click", async () => {
+          const intro = `Los ${pendingMembers.length} artículos pendientes de este grupo se marcarán como no empatables (son artículos distintos):`;
+          if (!await confirmSkip("Grupo no empatable", intro, pendingMembers)) return;
+          skipGroup.disabled = true;
+          try {
+            const body = await saveSkip(group, pendingMembers);
+            groupSelections.delete(group.id);
+            groupFeedback.textContent = `${pendingMembers.length} artículos marcados como no empatables por ${body.saved_by}. Quedó registrado en la auditoría.`;
+            groupFeedback.hidden = false;
+            await loadGroups(currentGroupPage);
+          } catch (error) { feedback.textContent = error.message; skipGroup.disabled = false; }
+        });
+        controls.append(save, skipGroup, feedback); card.append(controls);
         const orderedSubgroups = [...(group.subgroups || [])].sort((a, b) => String(a.saved_at).localeCompare(String(b.saved_at)) || a.id.localeCompare(b.id));
         orderedSubgroups.forEach((subgroup, subgroupIndex) => {
           const saved = document.createElement("details"); saved.className = "group-saved-subgroup";
@@ -756,6 +836,7 @@
           if (!response.ok) throw new Error(body.error || "No se pudieron cargar los grupos.");
           currentGroupPage = body.page;
           totalGroupPages = body.page_count;
+          showProgress(body.progress);
           groupSummary.textContent = `${number(body.group_total)} grupos visibles · ${number(body.subgroup_total)} subgrupos confirmados como mismo artículo · ${number(body.group_skip)} con artículos marcados “No empatar” · ${number(body.group_pending)} con artículos por revisar${body.search ? ` · búsqueda «${body.search}»: ${number(body.group_total)} de ${number(body.group_count_all)} grupos` : ""}`;
           groupSummary.textContent += body.transactions_checked_at
             ? ` · transacciones consultadas el ${body.transactions_checked_at.slice(0, 10).split("-").reverse().join("/")} por ${body.transactions_checked_by}`
@@ -845,6 +926,29 @@
       previousPage.addEventListener("click", () => { if (currentPage > 1) loadPage(currentPage - 1); });
       nextPage.addEventListener("click", () => { if (currentPage < totalPages) loadPage(currentPage + 1); });
       groupFilters.addEventListener("submit", event => { event.preventDefault(); loadGroups(1); });
+      const blockingReport = document.querySelector("#blocking-report");
+      blockingReport.addEventListener("click", async () => {
+        if (!currentJobId) return;
+        const label = blockingReport.textContent;
+        blockingReport.disabled = true;
+        blockingReport.textContent = "Preparando reporte…";
+        try {
+          const response = await fetch(`/api/v1/items/compare/${currentJobId}/blocking-report`);
+          if (!response.ok) throw new Error((await response.json()).error || "No se pudo generar el reporte.");
+          const url = URL.createObjectURL(await response.blob());
+          const link = document.createElement("a");
+          link.href = url;
+          link.download = `SIS_ITEMS_CANDIDATOS_BLOQUEO_${currentJobId}.xlsx`;
+          link.click();
+          setTimeout(() => URL.revokeObjectURL(url), 10000);
+        } catch (error) {
+          groupFeedback.textContent = error.message;
+          groupFeedback.hidden = false;
+        } finally {
+          blockingReport.textContent = label;
+          blockingReport.disabled = false;
+        }
+      });
       const transactionsRefresh = document.querySelector("#transactions-refresh");
       transactionsRefresh.addEventListener("click", async () => {
         if (!currentJobId) return;
@@ -988,6 +1092,7 @@
           const session = await response.json();
           if (!response.ok) throw new Error("No se pudo consultar el perfil de la sesión.");
           canDeleteRuns = Boolean(session.can_delete_comparisons);
+          sessionUsername = session.username || "";
           if (!reviewMode && !session.can_run_comparisons) {
             form.hidden = true;
             document.querySelector("#reviewer-notice").hidden = false;
