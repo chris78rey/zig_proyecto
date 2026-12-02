@@ -110,6 +110,13 @@ SQLite con fecha y responsable. El reporte de empates incluye las transacciones
 del origen y del maestro y la fecha de la consulta. Si la consulta falla al
 crear la corrida, esta se completa igual y las tarjetas no muestran el dato.
 
+Cada tarjeta de artículo lleva una marca con los mismos criterios del reporte
+de candidatos a bloqueo: «Candidato fuerte a bloquear» (sin transacciones y con
+precio o costo en 0), «Candidato a bloquear» (sin transacciones), «Candidato a
+bloquear · valor 0» (precio o costo en 0) y «Stock sin transacciones · no
+bloquear todavía». El motivo aparece al pasar el cursor. Sin foto de
+transacciones solo se marca el valor en 0.
+
 El administrador puede descargar «Candidatos a bloqueo», un Excel que cubre
 todos los artículos del `TIPO` de la corrida, no solo los de los grupos. Lee
 `SIS.ITEMS` en el momento y usa la foto de transacciones, que ahora guarda todo

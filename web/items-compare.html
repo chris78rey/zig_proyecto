@@ -357,10 +357,30 @@
       syncAutoSameThresholdMinimum();
       typeSelect.addEventListener("change", () => { compareButton.disabled = comparisonRunning || !typeSelect.value; resultsSection.hidden = true; errorMessage.hidden = true; });
 
+      // Mismos criterios que el reporte de candidatos a bloqueo. Sin foto de
+      // transacciones solo se puede juzgar el valor en cero.
+      function blockCandidate(item, transactions) {
+        const isZero = value => value === null || value === undefined || String(value).trim() === "" || Number(value) === 0;
+        const zeroValue = isZero(item.PRECIO_DE_VENTA) || isZero(item.COSTO_PROMEDIO);
+        const noTransactions = Boolean(transactions) && transactions.count === 0;
+        const stock = (Number(item.STOCK1) || 0) + (Number(item.STOCK2) || 0);
+        if (noTransactions && stock > 0) return { level: "warn", label: "Stock sin transacciones · no bloquear todavía", reason: "No tiene transacciones pero sí stock: hay un error de datos que revisar antes de bloquearlo." };
+        if (noTransactions && zeroValue) return { level: "strong", label: "Candidato fuerte a bloquear", reason: "Sin transacciones y con precio de venta o costo promedio en 0." };
+        if (noTransactions) return { level: "block", label: "Candidato a bloquear", reason: "No tiene ninguna transacción en SIS.TRANSACCIONES." };
+        if (zeroValue) return { level: "block", label: "Candidato a bloquear · valor 0", reason: "Precio de venta o costo promedio en 0 o vacío. Puede ser legítimo: revisa antes de bloquear." };
+        return null;
+      }
+
       function buildItemCard(label, item, transactions) {
         const card = document.createElement("article");
         card.className = "item-card";
         card.append(text("span", "item-label", label));
+        const candidate = blockCandidate(item, transactions);
+        if (candidate) {
+          const badge = text("span", `block-candidate block-candidate-${candidate.level}`, candidate.label);
+          badge.title = candidate.reason;
+          card.append(badge);
+        }
         card.append(text("h3", "item-description", item.DESCRIPCION));
         const key = document.createElement("dl");
         key.className = "key-list";
