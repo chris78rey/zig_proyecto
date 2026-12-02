@@ -3,6 +3,7 @@ const oracle = @import("oracle");
 const models = @import("models");
 const parquet = @import("parquet");
 const runner = @import("export").runner;
+const protocol = @import("export").protocol;
 
 var stop_requested = std.atomic.Value(bool).init(false);
 
@@ -29,7 +30,9 @@ const ProgressContext = struct { enabled: bool };
 fn publish(pointer: *anyopaque, event: runner.Event) void {
     const context: *ProgressContext = @ptrCast(@alignCast(pointer));
     if (!context.enabled) return;
-    std.debug.print("EXPORT_PROGRESS rows={d} batch={d} state={s}\n", .{ event.rows_processed, event.current_batch, @tagName(event.state) });
+    var buf: [160]u8 = undefined;
+    const line = protocol.progressLine(&buf, event.rows_processed, event.current_batch, @tagName(event.state)) catch return;
+    std.debug.print("{s}\n", .{line});
 }
 
 pub fn main(init: std.process.Init) !void {
@@ -112,7 +115,9 @@ pub fn main(init: std.process.Init) !void {
     const elapsed_ms = @as(f64, @floatFromInt(elapsed_ns)) / @as(f64, @floatFromInt(std.time.ns_per_ms));
     const limit_label = if (max_rows) |limit| try std.fmt.allocPrint(init.gpa, "{d}", .{limit}) else "todos";
     defer if (max_rows != null) init.gpa.free(limit_label);
-    std.debug.print("Exportación real correcta: {s}.{s}, filas={d}, archivo=part-00001.parquet, bytes={d}, limite={s}, tiempo_ejecucion={d:.3} ms. Valores omitidos.\n", .{ table.schema, table.table, event.rows_processed, destination.bytes_written, limit_label, elapsed_ms });
+    var buf: [512]u8 = undefined;
+    const line = try protocol.successLine(&buf, table.schema, table.table, event.rows_processed, destination.bytes_written, limit_label, elapsed_ms);
+    std.debug.print("{s}\n", .{line});
 }
 
 fn missingCredentials() error{MissingCredentials} {

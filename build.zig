@@ -99,7 +99,10 @@ pub fn build(b: *std.Build) void {
     const test_step = b.step("test", "Run unit tests");
     const runner_tests = b.createModule(.{ .root_source_file = b.path("src/export/runner.zig"), .target = target, .optimize = optimize });
     runner_tests.addImport("models", models);
+    const protocol_tests = b.createModule(.{ .root_source_file = b.path("src/export/protocol.zig"), .target = target, .optimize = optimize });
+    protocol_tests.addImport("models", models);
     const test_modules = [_]*std.Build.Module{
+        protocol_tests,
         b.createModule(.{ .root_source_file = b.path("src/oracle/sql.zig"), .target = target, .optimize = optimize }),
         b.createModule(.{ .root_source_file = b.path("src/oracle/config.zig"), .target = target, .optimize = optimize }),
         runner_tests,
@@ -108,6 +111,11 @@ pub fn build(b: *std.Build) void {
         const unit_tests = b.addTest(.{ .root_module = module });
         test_step.dependOn(&b.addRunArtifact(unit_tests).step);
     }
+    // El otro lado del acuerdo de salida: el servidor Python debe reconocer las
+    // mismas líneas (src/export/protocol_fixture.txt). Solo usa la biblioteca estándar.
+    const python_tests = b.addSystemCommand(&.{ "python3", "-B", "-m", "unittest", "discover", "-p", "test_*.py", "-s" });
+    python_tests.addDirectoryArg(b.path("scripts"));
+    test_step.dependOn(&python_tests.step);
 }
 
 fn addArrow(b: *std.Build, app: *std.Build.Module, pyarrow_dir: []const u8, arrow_lib: []const u8, parquet_lib: []const u8) void {

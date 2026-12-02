@@ -1,0 +1,10 @@
+# Líneas canónicas del acuerdo de salida entre el exportador Zig y el servidor
+# web (scripts/serve-web-probe.py). Las comprueban dos pruebas:
+#   - src/export/protocol.zig: el exportador debe producir exactamente estas líneas.
+#   - scripts/test_export_protocol.py: el servidor debe reconocerlas y extraer
+#     cada valor, y scripts/oracle-read-probe.sh debe producir la de verificación.
+# Si cambias un formato, cambia este archivo y ambos lados a la vez.
+EXPORT_PROGRESS rows=1000 batch=1 state=reading
+EXPORT_PROGRESS rows=9938 batch=10 state=completed
+Exportación real correcta: SIS.ITEMS, filas=9938, archivo=part-00001.parquet, bytes=1234567, limite=todos, tiempo_ejecucion=4321.500 ms. Valores omitidos.
+Verificación PyArrow correcta: filas=9938, columnas=50, formato=Parquet. Valores omitidos.

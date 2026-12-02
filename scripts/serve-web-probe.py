@@ -22,6 +22,10 @@ from urllib.parse import parse_qs, unquote, urlsplit
 
 import oracledb
 
+# Expresiones del acuerdo de salida con el exportador Zig (ver export_protocol.py).
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from export_protocol import EXPORT_RE, PROGRESS_RE, VERIFY_RE  # noqa: E402
+
 ROOT = Path(__file__).resolve().parents[1]
 WEB = ROOT / "web"
 PROBE = ROOT / "scripts" / "oracle-read-probe.sh"
@@ -44,11 +48,6 @@ MAX_OUTPUT = 8192
 STALE_MOVEMENT_DAYS = 730
 TRANSACTION_QUERY_TIMEOUT_MS = 5 * 60 * 1000
 IDENTIFIER = re.compile(r"^[A-Za-z][A-Za-z0-9_$#]{0,29}$")
-EXPORT_RE = re.compile(
-    r"Exportación real correcta: ([A-Z0-9_$#]+)\.([A-Z0-9_$#]+), filas=(\d+), "
-    r"archivo=([^,]+), bytes=(\d+), limite=([^,]+), tiempo_ejecucion=([\d.]+) ms\."
-)
-VERIFY_RE = re.compile(r"Verificación PyArrow correcta: filas=(\d+), columnas=(\d+), formato=Parquet\.")
 
 
 def load_local_env():
@@ -1275,7 +1274,7 @@ def run_items_compare(job_id, tipo, threshold, expected_rows, output_dir, creden
         output_tail = ""
         for line in process.stdout:
             output_tail = (output_tail + line)[-MAX_OUTPUT:]
-            progress = re.search(r"EXPORT_PROGRESS rows=(\d+) batch=(\d+) state=([a-z_]+)", line)
+            progress = PROGRESS_RE.search(line)
             if progress:
                 with items_jobs_lock:
                     export_state = progress.group(3)
