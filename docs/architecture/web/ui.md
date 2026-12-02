@@ -48,6 +48,11 @@ auditoría. Solo el administrador (`ITEMS_COMPARE_RUNNER_USER`) puede reabrir
 subgrupos, reactivar artículos marcados «No empatar» o cambiar un maestro ya
 elegido; el servidor verifica estas reglas al guardar. Las asignaciones de
 corridas anteriores se conservan en SQLite como historial, pero ya no se usan.
+Al añadir un artículo a un subgrupo en formación, su tarjeta no sale de la
+cuadrícula: deja un hueco del mismo tamaño con «Añadido al subgrupo» y un botón
+«Devolver aquí». Así los demás artículos no se desplazan y un segundo clic no
+cae sobre un artículo distinto.
+
 En la lista, los grupos se muestran solo para consulta. Para trabajar en uno se
 pulsa «Trabajar en este grupo»: la página oculta los demás grupos, los filtros y
 la paginación, y deja una barra fija para volver a la lista. Mientras alguien

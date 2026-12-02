@@ -506,8 +506,11 @@
           for (const member of group.members) {
             const key = memberKey(member);
             const stillPending = (group.pending_keys || []).some(pk => pkFields.every(field => String(pk[field] ?? "") === String(member.pk[field] ?? "")));
-            if (!stillPending || selected.has(key)) continue;
-            const entry = document.createElement("div"); entry.className = "group-available-item"; entry.draggable = canReview;
+            if (!stillPending) continue;
+            // El artículo añadido deja su hueco: así los demás no se corren y
+            // el siguiente clic no cae sobre un artículo distinto.
+            const isSelected = selected.has(key);
+            const entry = document.createElement("div"); entry.className = `group-available-item${isSelected ? " group-available-placeholder" : ""}`; entry.draggable = canReview && !isSelected;
             entry.addEventListener("dragstart", event => { event.dataTransfer.setData("text/plain", key); event.dataTransfer.effectAllowed = "move"; });
             entry.append(buildItemCard("ARTÍCULO DISPONIBLE", member.item, member.transactions));
             const add = document.createElement("button"); add.type = "button"; add.className = "group-add-item"; add.textContent = "Añadir →"; add.disabled = !canReview; add.addEventListener("click", () => addMember(member));
@@ -523,7 +526,17 @@
                 groupFeedback.textContent = `Artículo marcado como “No empatar” por ${body.saved_by}. Quedó registrado en la auditoría.`; groupFeedback.hidden = false; await loadGroups(currentGroupPage);
               } catch(error) { groupFeedback.textContent = error.message; groupFeedback.hidden = false; skip.disabled = false; }
             });
-            entry.append(skip); tray.append(entry);
+            entry.append(skip);
+            if (isSelected) {
+              const slot = document.createElement("div"); slot.className = "group-slot-overlay";
+              slot.append(text("span", "", "Añadido al subgrupo →"));
+              const back = document.createElement("button"); back.type = "button"; back.className = "group-slot-return"; back.textContent = "Devolver aquí";
+              back.addEventListener("click", () => removeMember(key));
+              slot.append(back);
+              entry.append(slot);
+              add.tabIndex = skip.tabIndex = -1;
+            }
+            tray.append(entry);
           }
         };
         const renderSelected = () => {
@@ -545,7 +558,7 @@
               if (canReview && (event.key === "Enter" || event.key === " ")) { event.preventDefault(); selectedMasterKey = key; renderSelected(); }
             });
             const remove = document.createElement("button"); remove.type = "button"; remove.className = "group-remove-item"; remove.textContent = "Quitar";
-            remove.addEventListener("click", event => { event.stopPropagation(); selected.delete(key); if (selectedMasterKey === key) selectedMasterKey = null; renderSelected(); });
+            remove.addEventListener("click", event => { event.stopPropagation(); removeMember(key); });
             entry.append(remove); selectedList.append(entry);
           }
           stateLine.textContent = selected.size < 2
@@ -554,6 +567,7 @@
           renderAvailable();
           if (typeof updateButton === "function") updateButton();
         };
+        const removeMember = key => { selected.delete(key); if (selectedMasterKey === key) selectedMasterKey = null; renderSelected(); };
         const addMember = member => { const key = memberKey(member); if (!selected.has(key)) selected.set(key, member); renderSelected(); };
         renderAvailable();
         if (canReview) {
