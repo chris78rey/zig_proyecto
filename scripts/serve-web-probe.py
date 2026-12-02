@@ -39,6 +39,7 @@ LOGIN_WINDOW_SECONDS = 15 * 60
 LOGIN_MAX_FAILURES_PER_USER = 5
 LOGIN_MAX_FAILURES_PER_IP = 20
 MAX_OUTPUT = 8192
+TRANSACTION_QUERY_TIMEOUT_MS = 5 * 60 * 1000
 IDENTIFIER = re.compile(r"^[A-Za-z][A-Za-z0-9_$#]{0,29}$")
 EXPORT_RE = re.compile(
     r"Exportación real correcta: ([A-Z0-9_$#]+)\.([A-Z0-9_$#]+), filas=(\d+), "
@@ -131,6 +132,7 @@ items_jobs_lock = threading.Lock()
 items_compare_jobs = {}
 items_compare_running = False
 items_review_lock = threading.Lock()
+transactions_snapshot_lock = threading.Lock()
 request_context = threading.local()
 sessions = {}
 sessions_lock = threading.Lock()
@@ -170,6 +172,13 @@ def init_review_db():
             db.execute("ALTER TABLE comparison_runs ADD COLUMN deleted_at TEXT")
         if "auto_same_threshold" not in run_columns:
             db.execute("ALTER TABLE comparison_runs ADD COLUMN auto_same_threshold INTEGER NOT NULL DEFAULT 94")
+        for column in ("transactions_checked_at", "transactions_checked_by"):
+            if column not in run_columns:
+                db.execute(f"ALTER TABLE comparison_runs ADD COLUMN {column} TEXT")
+        db.execute("""CREATE TABLE IF NOT EXISTS item_transaction_counts (
+            run_id TEXT NOT NULL, item_key TEXT NOT NULL, trn_count INTEGER NOT NULL,
+            last_date TEXT, PRIMARY KEY(run_id,item_key)
+        )""")
         db.execute("""CREATE TABLE IF NOT EXISTS comparison_run_audit (
             id INTEGER PRIMARY KEY AUTOINCREMENT, run_id TEXT NOT NULL,
             action TEXT NOT NULL, modified_by TEXT NOT NULL, modified_at TEXT NOT NULL
@@ -226,10 +235,10 @@ def init_review_db():
 init_review_db()
 
 
-def oracle_connection():
+def oracle_connection(credentials=None):
     # Siempre con la cuenta de quien inició sesión; nunca con la cuenta de
     # servicio de .env, para que Oracle aplique los permisos de cada usuario.
-    credentials = getattr(request_context, "credentials", None)
+    credentials = credentials or getattr(request_context, "credentials", None)
     user, password = credentials if credentials else ("", "")
     host = os.environ.get("ORACLE_HOST", "")
     sid = os.environ.get("ORACLE_SID", "")
@@ -410,27 +419,77 @@ def calculate_price_difference(pair):
     }
 
 
-def refresh_pair_assignments(run_id, pairs):
-    if not pairs:
-        return
-    ids = [review_pair_id(pair) for pair in pairs]
-    assignments = {}
-    with sqlite3.connect(ITEM_REVIEW_DB) as db:
-        for offset in range(0, len(ids), 900):
-            batch = ids[offset:offset + 900]
-            slots = ",".join("?" for _ in batch)
-            rows = db.execute(
-                f"SELECT pair_id,assigned_to,assigned_by,assigned_at FROM item_assignments WHERE run_id=? AND pair_id IN ({slots})",
-                [run_id, *batch],
-            )
-            for pair_id, assigned_to, assigned_by, assigned_at in rows:
-                assignments[pair_id] = {"assigned_to": assigned_to, "assigned_by": assigned_by, "assigned_at": assigned_at}
-    for pair in pairs:
-        pair["assignment"] = assignments.get(review_pair_id(pair))
-
-
 def item_pk_tuple(item):
     return tuple("" if item.get(field) is None else str(item.get(field)) for field in ITEM_PRIMARY_KEY_FIELDS)
+
+
+def group_matches_search(group, terms):
+    """True si cada término aparece en la descripción o la clave de algún
+    artículo del grupo. Sin términos, todos coinciden."""
+    if not terms:
+        return True
+    haystack = " ".join(
+        normalize_item_description(member["item"].get("DESCRIPCION")) + " "
+        + " ".join(normalize_item_description(member["pk"].get(field)) for field in ITEM_PRIMARY_KEY_FIELDS)
+        for member in group["members"]
+    )
+    return all(term in haystack for term in terms)
+
+
+def snapshot_item_transactions(run_id, tipo, credentials, username):
+    """Cuenta en SIS.TRANSACCIONES los movimientos de cada artículo de la corrida
+    y guarda esa foto en SQLite. Solo lee Oracle; los valores quedan fijos hasta
+    que se vuelva a consultar."""
+    with sqlite3.connect(ITEM_REVIEW_DB) as db:
+        run_keys = set()
+        for item_a, item_b in db.execute("SELECT item_a,item_b FROM comparison_candidates WHERE run_id=?", (run_id,)):
+            run_keys.add(item_pk_tuple(json.loads(item_a)))
+            run_keys.add(item_pk_tuple(json.loads(item_b)))
+    counts = {}
+    with oracle_connection(credentials) as connection:
+        connection.call_timeout = TRANSACTION_QUERY_TIMEOUT_MS
+        with connection.cursor() as cursor:
+            cursor.arraysize = 5000
+            # Un solo agrupado por tipo: usa el índice que empieza por ITM_TIPO
+            # y es mucho más rápido que consultar artículo por artículo.
+            cursor.execute(
+                "SELECT ITM_SBS_SCC_CODIGO, ITM_SBS_CODIGO, ITM_CODIGO, COUNT(*), MAX(FECHA) "
+                "FROM SIS.TRANSACCIONES WHERE ITM_TIPO = :tipo "
+                "GROUP BY ITM_SBS_SCC_CODIGO, ITM_SBS_CODIGO, ITM_CODIGO",
+                tipo=tipo,
+            )
+            for scc, sbs, codigo, total, last in cursor:
+                key = item_pk_tuple({"TIPO": tipo, "SBS_SCC_CODIGO": scc, "SBS_CODIGO": sbs, "CODIGO": codigo})
+                counts[key] = (int(total), last.strftime("%Y-%m-%d") if last else None)
+    now = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+    rows = [(run_id, json.dumps(key, ensure_ascii=False), *counts[key]) for key in sorted(run_keys) if key in counts]
+    with sqlite3.connect(ITEM_REVIEW_DB) as db:
+        db.execute("DELETE FROM item_transaction_counts WHERE run_id=?", (run_id,))
+        db.executemany("INSERT INTO item_transaction_counts (run_id,item_key,trn_count,last_date) VALUES (?,?,?,?)", rows)
+        db.execute("UPDATE comparison_runs SET transactions_checked_at=?,transactions_checked_by=? WHERE id=?", (now, username, run_id))
+        db.execute("INSERT INTO comparison_run_audit (run_id,action,modified_by,modified_at) VALUES (?,?,?,?)",
+                   (run_id, "transactions_snapshot", username, now))
+    return {"checked_at": now, "checked_by": username, "items_total": len(run_keys), "items_with_transactions": len(rows)}
+
+
+def load_item_transactions(run_id):
+    """Devuelve (consultado_el, consultado_por, {clave: {"count", "last"}}).
+    Si la corrida nunca se consultó, consultado_el es None."""
+    with sqlite3.connect(ITEM_REVIEW_DB) as db:
+        run = db.execute("SELECT transactions_checked_at,transactions_checked_by FROM comparison_runs WHERE id=?", (run_id,)).fetchone()
+        if not run or not run[0]:
+            return None, None, {}
+        counts = {tuple(json.loads(item_key)): {"count": total, "last": last}
+                  for item_key, total, last in db.execute(
+                      "SELECT item_key,trn_count,last_date FROM item_transaction_counts WHERE run_id=?", (run_id,))}
+    return run[0], run[1], counts
+
+
+def item_transactions(checked_at, counts, pk):
+    """Movimientos de un artículo según la foto, o None si no hay foto."""
+    if not checked_at:
+        return None
+    return counts.get(item_pk_tuple(pk), {"count": 0, "last": None})
 
 
 def build_comparison_groups(run_id, pairs, min_score):
@@ -557,26 +616,27 @@ def group_merge_plan_workbook(run_id):
     run = load_comparison_run(run_id)
     if run is None or run.get("state") != "completed":
         return None
-    refresh_pair_assignments(run_id, run["results"])
     groups = build_comparison_groups(run_id, run["results"], run.get("auto_same_threshold", 94))
     attach_group_decisions(run_id, groups)
     mapping_headers = [
         "TIPO_ORIGEN", "SBS_SCC_CODIGO_ORIGEN", "SBS_CODIGO_ORIGEN", "CODIGO_ORIGEN",
         "DESCRIPCION_ORIGEN", "TIPO_MAESTRO", "SBS_SCC_CODIGO_MAESTRO",
         "SBS_CODIGO_MAESTRO", "CODIGO_MAESTRO", "DESCRIPCION_MAESTRO", "ACCION",
-        "ID_CORRIDA", "ID_GRUPO", "ID_SUBGRUPO", "USUARIO_ASIGNADO", "DECIDIDO_POR",
+        "ID_CORRIDA", "ID_GRUPO", "ID_SUBGRUPO", "DECIDIDO_POR",
         "FECHA_DECISION", "PUNTAJE_SUBGRUPO",
+        "TRANSACCIONES_ORIGEN", "TRANSACCIONES_MAESTRO", "TRANSACCIONES_CONSULTADAS_EL",
     ]
+    checked_at, _checked_by, transaction_counts = load_item_transactions(run_id)
+
+    def transaction_total(pk):
+        info = item_transactions(checked_at, transaction_counts, pk)
+        return info["count"] if info else None
     pending_headers = [
-        "ARTICULOS_CONFIRMADOS", "ARTICULOS_DEL_SUBGRUPO", "USUARIO_ASIGNADO",
+        "ARTICULOS_CONFIRMADOS", "ARTICULOS_DEL_SUBGRUPO",
         "DECIDIDO_POR", "FECHA_DECISION", "ID_CORRIDA", "ID_GRUPO", "ID_SUBGRUPO",
     ]
     mapping_rows, pending_rows = [], []
     for group in groups:
-        assignees = [(link.get("assignment") or {}).get("assigned_to") for link in group["links"]]
-        assigned_to = assignees[0] if assignees and all(
-            user and user.casefold() == assignees[0].casefold() for user in assignees
-        ) else ""
         for review in group.get("subgroups", []):
             if review.get("decision") != "unify":
                 continue
@@ -591,7 +651,7 @@ def group_merge_plan_workbook(run_id):
                     descriptions.append(f"{member['item'].get('DESCRIPCION') or 'Sin descripción'} [{key_text}]")
                 member_summary = " · ".join(descriptions)
                 pending_rows.append([
-                    len(selected_members), member_summary, assigned_to, review.get("saved_by"),
+                    len(selected_members), member_summary, review.get("saved_by"),
                     review.get("saved_at"), run_id, group["id"], review["id"],
                 ])
                 continue
@@ -609,7 +669,8 @@ def group_merge_plan_workbook(run_id):
                 values.append(source.get("DESCRIPCION"))
                 values.extend(canonical.get(field) for field in ITEM_PRIMARY_KEY_FIELDS)
                 values.extend([canonical.get("DESCRIPCION"), "EMPATAR CON MAESTRO", run_id, group["id"], review["id"],
-                               assigned_to, review.get("saved_by"), review.get("saved_at"), subgroup_score])
+                               review.get("saved_by"), review.get("saved_at"), subgroup_score,
+                               transaction_total(member["pk"]), transaction_total(canonical_member["pk"]), checked_at])
                 mapping_rows.append(values)
 
     workbook = Workbook()
@@ -641,50 +702,40 @@ def group_merge_plan_workbook(run_id):
             cell.font = Font(bold=True, color="FFFFFF")
             cell.fill = header_fill
             cell.alignment = Alignment(wrap_text=True, vertical="center")
-        if sheet is mapping_sheet:
-            for column_index in range(6, 11):
+        for column_index, header in enumerate(headers, 1):
+            if header.endswith("_MAESTRO") and not header.startswith("TRANSACCIONES"):
                 sheet.cell(row=3, column=column_index).fill = PatternFill("solid", fgColor="176B55")
         for row_values in rows:
             row_index = sheet.max_row + 1
             for column_index, value in enumerate(row_values, 1):
                 cell = sheet.cell(row=row_index, column=column_index, value=value)
-                cell.alignment = Alignment(vertical="top", wrap_text=column_index in (5, 10) if sheet is mapping_sheet else column_index == 2)
-                if sheet is mapping_sheet and 6 <= column_index <= 10:
+                header = headers[column_index - 1]
+                cell.alignment = Alignment(vertical="top", wrap_text=header.startswith(("DESCRIPCION", "ARTICULOS_DEL")))
+                if header.endswith("_MAESTRO") and not header.startswith("TRANSACCIONES"):
                     cell.fill = PatternFill("solid", fgColor="EAF6EF")
-                text_columns = (1, 2, 3, 4, 6, 7, 8, 9, 12, 13, 14) if sheet is mapping_sheet else (6, 7, 8)
-                if column_index in text_columns and value is not None:
+                text_columns = {*(f"{field}_{side}" for field in ITEM_PRIMARY_KEY_FIELDS for side in ("ORIGEN", "MAESTRO")),
+                                "ID_CORRIDA", "ID_GRUPO", "ID_SUBGRUPO"}
+                if header in text_columns and value is not None:
                     cell.value = str(value)
                     cell.number_format = "@"
-                if sheet is mapping_sheet and column_index == 18:
+                if header == "PUNTAJE_SUBGRUPO":
                     cell.number_format = '0.0"%"'
                 force_text_cell(cell)
             long_text = max((len(str(value)) for value in row_values if value is not None), default=0)
             sheet.row_dimensions[row_index].height = min(120, max(34, 15 * ((long_text + 89) // 90)))
         sheet.freeze_panes = "A4"
         sheet.auto_filter.ref = f"A3:{excel_column(len(headers))}{max(3, sheet.max_row)}"
-    for column, width in {"A": 14, "B": 27, "C": 23, "D": 17, "E": 42, "F": 14, "G": 27, "H": 23, "I": 17, "J": 42, "K": 24, "L": 35, "M": 27, "N": 27, "O": 24, "P": 24, "Q": 23, "R": 18}.items():
-        mapping_sheet.column_dimensions[column].width = width
-    for column, width in {"A": 35, "B": 27, "C": 27, "D": 20, "E": 90, "F": 24, "G": 24, "H": 23}.items():
-        pending_sheet.column_dimensions[column].width = width
+    widths = {"DESCRIPCION": 42, "ARTICULOS_DEL_SUBGRUPO": 90, "ID_CORRIDA": 35, "ACCION": 24}
+    for sheet, headers in ((mapping_sheet, mapping_headers), (pending_sheet, pending_headers)):
+        for column_index, header in enumerate(headers, 1):
+            width = next((value for prefix, value in widths.items() if header.startswith(prefix)), max(14, min(27, len(header) + 4)))
+            sheet.column_dimensions[excel_column(column_index)].width = width
     mapping_sheet.page_setup.orientation = "landscape"
     pending_sheet.page_setup.orientation = "landscape"
     pending_sheet.page_setup.fitToWidth = 1
     stream = BytesIO()
     workbook.save(stream)
     return stream.getvalue()
-
-
-def assign_run_pairs(run_id, pairs, assigned_to, assigned_by):
-    now = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
-    records = [(run_id, review_pair_id(pair), assigned_to, assigned_by, now) for pair in pairs]
-    with sqlite3.connect(ITEM_REVIEW_DB) as db:
-        db.executemany("""INSERT INTO item_assignments (run_id,pair_id,assigned_to,assigned_by,assigned_at)
-            VALUES (?,?,?,?,?) ON CONFLICT(run_id,pair_id) DO UPDATE SET
-            assigned_to=excluded.assigned_to,assigned_by=excluded.assigned_by,assigned_at=excluded.assigned_at""", records)
-        db.executemany("""INSERT INTO item_assignment_audit (run_id,pair_id,assigned_to,assigned_by,assigned_at)
-            VALUES (?,?,?,?,?)""", records)
-    refresh_pair_assignments(run_id, pairs)
-    return now
 
 
 def attach_decision_audit(pairs):
@@ -739,14 +790,11 @@ def persist_comparison_results(run_id, pairs, row_count, candidate_count):
 def comparison_run_list(username, can_manage):
     with sqlite3.connect(ITEM_REVIEW_DB) as db:
         db.row_factory = sqlite3.Row
+        # Sin asignaciones: cualquier usuario Oracle ve las corridas completadas;
+        # solo el responsable ve además las que están en curso o fallaron.
         if not can_manage:
             return [dict(row) for row in db.execute(
-                """SELECT r.id,r.tipo,r.threshold,r.state,r.created_by,r.created_at,r.completed_at,
-                r.rows_processed,r.candidate_count,(SELECT COUNT(*) FROM item_assignments x
-                WHERE x.run_id=r.id AND x.assigned_to=? COLLATE NOCASE) AS retained_count,r.error FROM comparison_runs r
-                WHERE r.state!='deleted' AND EXISTS (SELECT 1 FROM item_assignments a
-                WHERE a.run_id=r.id AND a.assigned_to=? COLLATE NOCASE) ORDER BY r.created_at DESC LIMIT 100""",
-                (username, username),
+                "SELECT id,tipo,threshold,state,created_by,created_at,completed_at,rows_processed,candidate_count,retained_count,error FROM comparison_runs WHERE state='completed' ORDER BY created_at DESC LIMIT 100"
             )]
         return [dict(row) for row in db.execute(
             "SELECT id,tipo,threshold,state,created_by,created_at,completed_at,rows_processed,candidate_count,retained_count,error FROM comparison_runs WHERE state!='deleted' ORDER BY created_at DESC LIMIT 100"
@@ -800,359 +848,6 @@ def load_run_pair(run_id, ordinal):
     return pair
 
 
-LEGACY_ASSIGNMENT_HEADERS = ["ORDEN", "ID_CORRIDA"] + [f"{field}_{side}" for side in ("A", "B") for field in (*ITEM_PRIMARY_KEY_FIELDS, "DESCRIPCION", "PRECIO_DE_VENTA")] + ["USUARIO_ORACLE"]
-ASSIGNMENT_HEADERS = ["ORDEN", "ID_CORRIDA", "ID_GRUPO"] + LEGACY_ASSIGNMENT_HEADERS[2:]
-LEGACY_GROUP_ASSIGNMENT_HEADERS = ["ID_CORRIDA", "ID_GRUPO", "TIPO", "CANTIDAD_ARTICULOS", "SIMILITUD_MINIMA", "SIMILITUD_MAXIMA", "USUARIO_ORACLE"]
-PREVIOUS_GROUP_ASSIGNMENT_HEADERS = ["USUARIO_ORACLE", "ID_CORRIDA", "ID_GRUPO", "TIPO", "CANTIDAD_ARTICULOS", "RESUMEN_ARTICULOS", "SIMILITUD_MINIMA", "SIMILITUD_MAXIMA"]
-GROUP_ASSIGNMENT_HEADERS = ["USUARIO_ORACLE", "PK_TIPO_REFERENCIA", "PK_SBS_SCC_CODIGO_REFERENCIA", "PK_SBS_CODIGO_REFERENCIA", "PK_CODIGO_REFERENCIA", "ID_GRUPO", "CANTIDAD_ARTICULOS", "RESUMEN_ARTICULOS", "SIMILITUD_MINIMA", "SIMILITUD_MAXIMA", "ID_CORRIDA"]
-GROUP_ITEM_HEADERS = ["ID_CORRIDA", "ID_GRUPO", *ITEM_PRIMARY_KEY_FIELDS, "DESCRIPCION", "UNIDAD", "ESTADO", "STOCK1", "PRECIO_DE_VENTA"]
-
-
-def assignment_workbook(run_id):
-    from openpyxl import Workbook
-    from openpyxl.cell import WriteOnlyCell
-    from openpyxl.styles import Alignment, Font, PatternFill, Protection
-    from openpyxl.worksheet.datavalidation import DataValidation
-    from openpyxl.workbook.defined_name import DefinedName
-
-    run = load_comparison_run(run_id)
-    if run is None or run.get("state") != "completed":
-        return None
-    refresh_pair_assignments(run_id, run["results"])
-    groups = build_comparison_groups(run_id, run["results"], run.get("auto_same_threshold", 94))
-    try:
-        reviewers = oracle_reviewer_users()
-    except Exception:
-        with sqlite3.connect(ITEM_REVIEW_DB) as db:
-            reviewers = [row[0] for row in db.execute(
-                "SELECT DISTINCT assigned_to FROM item_group_assignments WHERE run_id=? ORDER BY assigned_to", (run_id,)
-            ) if row[0]]
-    reviewers = sorted(set(reviewers), key=str.casefold)
-    workbook = Workbook()
-    sheet = workbook.active
-    sheet.title = "Asignaciones"
-    details = workbook.create_sheet("Articulos")
-    user_sheet = workbook.create_sheet("Usuarios Oracle")
-    sheet.append(["ASIGNACIÓN DE GRUPOS · SIS.ITEMS"])
-    sheet.merge_cells(start_row=1, start_column=1, end_row=1, end_column=len(GROUP_ASSIGNMENT_HEADERS))
-    sheet.append(["Una fila representa un grupo completo. Elige un usuario Oracle en USUARIO_ORACLE; los grupos sin usuario conservan su asignación actual."])
-    sheet.merge_cells(start_row=2, start_column=1, end_row=2, end_column=len(GROUP_ASSIGNMENT_HEADERS))
-    sheet.append(["Solo edita USUARIO_ORACLE (columna A). La clave corresponde al primer artículo de Articulos y ayuda a identificar su bodega o pertenencia; los demás campos son de consulta."])
-    sheet.merge_cells(start_row=3, start_column=1, end_row=3, end_column=len(GROUP_ASSIGNMENT_HEADERS))
-    sheet.append(GROUP_ASSIGNMENT_HEADERS)
-    user_sheet.append(["USUARIO_ORACLE"])
-    for reviewer in reviewers:
-        user_sheet.append([reviewer])
-    if reviewers:
-        workbook.defined_names.add(DefinedName("UsuariosOracle", attr_text=f"'Usuarios Oracle'!$A$2:$A${len(reviewers) + 1}"))
-        user_sheet.sheet_state = "hidden"
-    header_fill = PatternFill("solid", fgColor="1F4E78")
-    for target, headers in ((details, GROUP_ITEM_HEADERS),):
-        cells = []
-        for name in headers:
-            cell = WriteOnlyCell(target, value=name)
-            cell.font = Font(bold=True, color="FFFFFF")
-            cell.fill = header_fill
-            cells.append(cell)
-        target.append(cells)
-    sheet.sheet_view.showGridLines = False
-    sheet.row_dimensions[1].height = 26
-    sheet.row_dimensions[2].height = 32
-    sheet.row_dimensions[3].height = 25
-    sheet.row_dimensions[4].height = 48
-    sheet[1][0].font = Font(bold=True, size=16, color="FFFFFF")
-    sheet[1][0].fill = PatternFill("solid", fgColor="176B55")
-    sheet[2][0].font = Font(italic=True, color="365854")
-    sheet[2][0].alignment = Alignment(vertical="center", wrap_text=True)
-    sheet[3][0].font = Font(italic=True, color="718783")
-    sheet[3][0].alignment = Alignment(vertical="center", wrap_text=True)
-    for cell in sheet[4]:
-        cell.font = Font(bold=True, color="FFFFFF")
-        cell.fill = header_fill
-        cell.alignment = Alignment(vertical="center", wrap_text=True)
-    for group in groups:
-        assigned = [(link.get("assignment") or {}).get("assigned_to") for link in group["links"]]
-        assigned_users = {user.casefold(): user for user in assigned if user}
-        reviewer = next(iter(assigned_users.values())) if assigned and all(assigned) and len(assigned_users) == 1 else ""
-        descriptions = list(dict.fromkeys(str(member["item"].get("DESCRIPCION") or "").strip()
-                                          for member in group["members"] if str(member["item"].get("DESCRIPCION") or "").strip()))
-        summary = " · ".join(descriptions)
-        if len(summary) > 500:
-            summary = summary[:497] + "..."
-        reference_pk = group["members"][0]["pk"]
-        assignment_values = [reviewer]
-        assignment_values.extend(reference_pk.get(field) for field in ITEM_PRIMARY_KEY_FIELDS)
-        assignment_values.extend((group["id"], len(group["members"]), summary,
-                                  group["min_score"], group["max_score"], run_id))
-        assignment_cells = []
-        for index, value in enumerate(assignment_values):
-            cell = WriteOnlyCell(sheet, value=value)
-            if index in (0, 1, 2, 3, 4, 5, 10) and value is not None:
-                cell.data_type = "s"
-                cell.number_format = "@"
-            force_text_cell(cell)
-            if index in (8, 9):
-                cell.number_format = '0.0"%"'
-            if index == 7:
-                cell.alignment = Alignment(vertical="top", wrap_text=True)
-            if index == 0:
-                cell.protection = Protection(locked=False)
-                cell.fill = PatternFill("solid", fgColor="FFF2CC")
-                cell.font = Font(bold=True, color="365854")
-            assignment_cells.append(cell)
-        sheet.append(assignment_cells)
-        for member in group["members"]:
-            item = member["item"]
-            values = [run_id, group["id"]]
-            values.extend(item.get(field) for field in ITEM_PRIMARY_KEY_FIELDS)
-            values.extend(item.get(field) for field in ("DESCRIPCION", "UNIDAD", "ESTADO", "STOCK1", "PRECIO_DE_VENTA"))
-            cells = []
-            for value in values:
-                cell = WriteOnlyCell(details, value=value)
-                if isinstance(value, str):
-                    cell.data_type = "s"
-                if GROUP_ITEM_HEADERS[len(cells)] in ("ID_CORRIDA", "ID_GRUPO", *ITEM_PRIMARY_KEY_FIELDS) and value is not None:
-                    cell.number_format = "@"
-                elif GROUP_ITEM_HEADERS[len(cells)] in ("STOCK1", "PRECIO_DE_VENTA") and isinstance(value, (int, float)):
-                    cell.number_format = "#,##0.00"
-                cells.append(cell)
-            details.append(cells)
-    if reviewers and groups:
-        validation = DataValidation(type="list", formula1="=UsuariosOracle", allow_blank=True)
-        validation.errorTitle = "Usuario Oracle no válido"
-        validation.error = "Elige un usuario de la lista desplegable."
-        validation.showErrorMessage = True
-        sheet.add_data_validation(validation)
-        validation.add(f"A5:A{len(groups) + 4}")
-    sheet.freeze_panes = "B5"
-    sheet.auto_filter.ref = f"A4:{excel_column(len(GROUP_ASSIGNMENT_HEADERS))}{len(groups) + 4}"
-    for column, width in {"A": 24, "B": 15, "C": 28, "D": 26, "E": 20, "F": 28, "G": 18, "H": 46, "I": 17, "J": 17, "K": 36}.items():
-        sheet.column_dimensions[column].width = width
-    protection_password = secrets.token_urlsafe(9)
-    for protected_sheet in (sheet, details, user_sheet):
-        protected_sheet.protection.sheet = True
-        protected_sheet.protection.set_password(protection_password)
-        protected_sheet.protection.autoFilter = True
-        protected_sheet.protection.sort = True
-    details.sheet_view.showGridLines = False
-    details.freeze_panes = "A2"
-    details.auto_filter.ref = f"A1:{excel_column(len(GROUP_ITEM_HEADERS))}{sum(len(group['members']) for group in groups) + 1}"
-    for column, width in {"A": 36, "B": 28, "C": 12, "D": 20, "E": 18, "F": 14, "G": 14, "H": 48, "I": 14, "J": 14, "K": 20}.items():
-        details.column_dimensions[column].width = width
-    stream = BytesIO()
-    workbook.save(stream)
-    return stream.getvalue()
-
-
-def import_assignment_workbook(run_id, contents, assigned_by):
-    from openpyxl import load_workbook
-
-    run = load_comparison_run(run_id)
-    if run is None or run.get("state") != "completed":
-        raise ValueError("La corrida no está disponible para asignar grupos.")
-    try:
-        workbook = load_workbook(BytesIO(contents), read_only=True, data_only=True)
-    except Exception as error:
-        raise ValueError("El archivo no es un Excel XLSX válido.") from error
-    try:
-        if "Asignaciones" not in workbook.sheetnames:
-            raise ValueError("Falta la hoja Asignaciones.")
-        sheet = workbook["Asignaciones"]
-        header = None
-        header_row = None
-        for line_number, candidate in enumerate(sheet.iter_rows(values_only=True), 1):
-            candidate = list(candidate or [])
-            if candidate in (ASSIGNMENT_HEADERS, LEGACY_ASSIGNMENT_HEADERS):
-                header = candidate
-                workbook.close()
-                return import_legacy_assignment_workbook(run_id, contents, assigned_by)
-            if candidate in (GROUP_ASSIGNMENT_HEADERS, PREVIOUS_GROUP_ASSIGNMENT_HEADERS, LEGACY_GROUP_ASSIGNMENT_HEADERS):
-                header, header_row = candidate, line_number
-                break
-        if header is None:
-            raise ValueError("No se encontró el encabezado de asignación por grupos.")
-        if "Articulos" not in workbook.sheetnames or list(next(workbook["Articulos"].iter_rows(values_only=True), None) or []) != GROUP_ITEM_HEADERS:
-            raise ValueError("Falta la hoja Articulos o sus columnas no coinciden con la plantilla.")
-        try:
-            known_users = {user.casefold() for user in oracle_reviewer_users()}
-        except Exception as error:
-            raise ValueError("No se pudo verificar el catálogo de usuarios Oracle.") from error
-        positions = {name: index for index, name in enumerate(header)}
-        groups = build_comparison_groups(run_id, run["results"], run.get("auto_same_threshold", 94))
-        group_by_id = {group["id"]: group for group in groups}
-        assignments, seen, errors, unchanged = {}, set(), [], 0
-        rows = sheet.iter_rows(min_row=header_row + 1, values_only=True)
-        for row_number, row in enumerate(rows, header_row + 1):
-            if not row or all(value is None or value == "" for value in row):
-                continue
-            supplied_run = str(row[positions["ID_CORRIDA"]] or "").strip() if len(row) > positions["ID_CORRIDA"] else ""
-            group_id = str(row[positions["ID_GRUPO"]] or "").strip() if len(row) > positions["ID_GRUPO"] else ""
-            username = row[positions["USUARIO_ORACLE"]] if len(row) > positions["USUARIO_ORACLE"] else None
-            if supplied_run != run_id:
-                errors.append(f"fila {row_number}: ID_CORRIDA no corresponde a esta corrida")
-                continue
-            if group_id not in group_by_id:
-                errors.append(f"fila {row_number}: ID_GRUPO no pertenece a esta corrida")
-                continue
-            if group_id in seen:
-                errors.append(f"fila {row_number}: ID_GRUPO duplicado; debe existir una sola fila por grupo")
-                continue
-            seen.add(group_id)
-            if username is None or str(username).strip() == "":
-                unchanged += 1
-                continue
-            username = str(username).strip()
-            if not IDENTIFIER.fullmatch(username):
-                errors.append(f"fila {row_number}: usuario Oracle inválido")
-                continue
-            if username.casefold() not in known_users:
-                errors.append(f"fila {row_number}: el usuario no existe en Oracle")
-                continue
-            assignments[group_id] = username
-        if errors:
-            raise ValueError("No se guardó ninguna asignación. " + "; ".join(errors[:10]))
-        if not assignments:
-            raise ValueError("Elige un usuario Oracle en USUARIO_ORACLE para al menos un grupo.")
-        pair_by_id = {review_pair_id(pair): pair for pair in run["results"]}
-        pair_assignments = {}
-        for group_id, reviewer in assignments.items():
-            for link in group_by_id[group_id]["links"]:
-                pair_assignments[link["pair_id"]] = (pair_by_id[link["pair_id"]], reviewer)
-        now = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
-        records = [(run_id, pair_id, reviewer, assigned_by, now)
-                   for pair_id, (_pair, reviewer) in pair_assignments.items()]
-        group_records = [(run_id, group_id, reviewer, assigned_by, now)
-                         for group_id, reviewer in assignments.items()]
-        with sqlite3.connect(ITEM_REVIEW_DB) as db:
-            db.execute("BEGIN IMMEDIATE")
-            db.executemany("""INSERT INTO item_assignments (run_id,pair_id,assigned_to,assigned_by,assigned_at)
-                VALUES (?,?,?,?,?) ON CONFLICT(run_id,pair_id) DO UPDATE SET
-                assigned_to=excluded.assigned_to,assigned_by=excluded.assigned_by,assigned_at=excluded.assigned_at""", records)
-            db.executemany("INSERT INTO item_assignment_audit (run_id,pair_id,assigned_to,assigned_by,assigned_at) VALUES (?,?,?,?,?)", records)
-            db.executemany("""INSERT INTO item_group_assignments (run_id,group_id,assigned_to,assigned_by,assigned_at)
-                VALUES (?,?,?,?,?) ON CONFLICT(run_id,group_id) DO UPDATE SET
-                assigned_to=excluded.assigned_to,assigned_by=excluded.assigned_by,assigned_at=excluded.assigned_at""", group_records)
-            db.executemany("INSERT INTO item_group_assignment_audit (run_id,group_id,assigned_to,assigned_by,assigned_at) VALUES (?,?,?,?,?)", group_records)
-        refresh_pair_assignments(run_id, [pair for pair, _reviewer in pair_assignments.values()])
-        return {"assigned_count": len(assignments), "assigned_pairs_count": len(records), "unchanged_count": unchanged}
-    finally:
-        try: workbook.close()
-        except Exception: pass
-
-
-def import_legacy_assignment_workbook(run_id, contents, assigned_by):
-    from openpyxl import load_workbook
-
-    run = load_comparison_run(run_id)
-    if run is None or run.get("state") != "completed":
-        raise ValueError("La corrida no está disponible para asignar pares.")
-    try:
-        workbook = load_workbook(BytesIO(contents), read_only=True, data_only=True)
-    except Exception as error:
-        raise ValueError("El archivo no es un Excel XLSX válido.") from error
-    try:
-        if "Asignaciones" not in workbook.sheetnames:
-            raise ValueError("Falta la hoja Asignaciones.")
-        sheet = workbook["Asignaciones"]
-        rows = sheet.iter_rows(values_only=True)
-        header = next(rows, None)
-        header = list(header or [])
-        if header not in (ASSIGNMENT_HEADERS, LEGACY_ASSIGNMENT_HEADERS):
-            raise ValueError("La plantilla no coincide con el formato esperado.")
-        positions = {name: index for index, name in enumerate(header)}
-        group_by_pair, group_by_id = {}, {}
-        pair_by_id = {review_pair_id(pair): pair for pair in run["results"]}
-        if "ID_GRUPO" in positions:
-            for group in build_comparison_groups(run_id, run["results"], run.get("auto_same_threshold", 94)):
-                group_by_id[group["id"]] = group
-                for link in group["links"]:
-                    group_by_pair[link["pair_id"]] = group["id"]
-        selected, seen, errors, unchanged = [], set(), [], 0
-        group_assignments, blank_group_rows = {}, {}
-        for row_number, row in enumerate(rows, 2):
-            if not row or all(value is None or value == "" for value in row):
-                continue
-            username = row[positions["USUARIO_ORACLE"]] if len(row) > positions["USUARIO_ORACLE"] else None
-            if username is None or str(username).strip() == "":
-                unchanged += 1
-                if "ID_GRUPO" in positions:
-                    blank_group = str(row[positions["ID_GRUPO"]] or "").strip()
-                    if blank_group:
-                        blank_group_rows[blank_group] = blank_group_rows.get(blank_group, 0) + 1
-                continue
-            username = str(username).strip()
-            ordinal_raw = row[positions["ORDEN"]] if len(row) > positions["ORDEN"] else None
-            if not IDENTIFIER.fullmatch(username):
-                errors.append(f"fila {row_number}: usuario Oracle inválido")
-                continue
-            if str(row[positions["ID_CORRIDA"]]).strip() != run_id:
-                errors.append(f"fila {row_number}: ID_CORRIDA no corresponde a esta corrida")
-                continue
-            try:
-                ordinal = int(ordinal_raw)
-                if isinstance(ordinal_raw, bool) or float(ordinal_raw) != ordinal:
-                    raise ValueError
-            except (ValueError, TypeError):
-                errors.append(f"fila {row_number}: ORDEN inválido")
-                continue
-            if not 1 <= ordinal <= len(run["results"]) or ordinal in seen:
-                errors.append(f"fila {row_number}: ORDEN duplicado o fuera de rango")
-                continue
-            pair = run["results"][ordinal - 1]
-            valid = True
-            for side in ("A", "B"):
-                candidate = pair[side.lower()]
-                for field in ITEM_PRIMARY_KEY_FIELDS:
-                    index = positions[f"{field}_{side}"]
-                    actual = row[index] if len(row) > index else None
-                    if str(actual if actual is not None else "").strip() != str(candidate.get(field) if candidate.get(field) is not None else "").strip():
-                        valid = False
-            if not valid:
-                errors.append(f"fila {row_number}: las claves A/B no coinciden con el par guardado")
-                continue
-            supplied_group = ""
-            if "ID_GRUPO" in positions:
-                supplied_group = str(row[positions["ID_GRUPO"]] or "").strip()
-                expected_group = group_by_pair.get(review_pair_id(pair), "")
-                if str(supplied_group or "").strip() != expected_group:
-                    errors.append(f"fila {row_number}: ID_GRUPO no corresponde a las claves A/B")
-                    continue
-                if supplied_group:
-                    previous_user = group_assignments.get(supplied_group)
-                    if previous_user and previous_user.casefold() != username.casefold():
-                        errors.append(f"fila {row_number}: todas las relaciones de un grupo deben tener el mismo usuario Oracle")
-                        continue
-                    group_assignments[supplied_group] = username
-            seen.add(ordinal)
-            pair["_assigned_to"] = username
-            selected.append(pair)
-        if errors:
-            raise ValueError("No se guardó ninguna asignación. " + "; ".join(errors[:10]))
-        if group_assignments:
-            selected_by_pair = {review_pair_id(pair): pair for pair in selected}
-            for group_id, reviewer in group_assignments.items():
-                group = group_by_id[group_id]
-                for link in group["links"]:
-                    pair = pair_by_id.get(link["pair_id"])
-                    if pair is not None:
-                        pair["_assigned_to"] = reviewer
-                        selected_by_pair[link["pair_id"]] = pair
-                unchanged -= blank_group_rows.get(group_id, 0)
-            selected = list(selected_by_pair.values())
-        if not selected:
-            raise ValueError("El Excel no contiene usuarios en USUARIO_ORACLE.")
-        # Each row may target a different reviewer. Persist all rows and audit in one transaction.
-        now = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
-        records = [(run_id, review_pair_id(pair), pair["_assigned_to"], assigned_by, now) for pair in selected]
-        with sqlite3.connect(ITEM_REVIEW_DB) as db:
-            db.execute("BEGIN IMMEDIATE")
-            db.executemany("""INSERT INTO item_assignments (run_id,pair_id,assigned_to,assigned_by,assigned_at)
-                VALUES (?,?,?,?,?) ON CONFLICT(run_id,pair_id) DO UPDATE SET
-                assigned_to=excluded.assigned_to,assigned_by=excluded.assigned_by,assigned_at=excluded.assigned_at""", records)
-            db.executemany("INSERT INTO item_assignment_audit (run_id,pair_id,assigned_to,assigned_by,assigned_at) VALUES (?,?,?,?,?)", records)
-        return {"assigned_count": len(selected), "unchanged_count": unchanged}
-    finally:
-        workbook.close()
 
 
 def save_item_decision(pair, decision, keep, run_id):
@@ -1243,6 +938,13 @@ def run_items_compare(job_id, tipo, threshold, expected_rows, output_dir, creden
         pairs, candidate_count = compare_item_records(records, threshold)
         persist_comparison_results(job_id, pairs, len(records), candidate_count)
         persisted = True
+        try:
+            with items_jobs_lock:
+                created_by = items_compare_jobs[job_id].get("created_by", "desconocido")
+            snapshot_item_transactions(job_id, tipo, credentials, created_by)
+        except Exception as error:
+            # La corrida sirve igual sin la foto; se puede consultar después.
+            log_event(f"comparación {job_id}: no se pudo consultar SIS.TRANSACCIONES ({type(error).__name__})")
         pairs = attach_item_decisions(pairs)
         attach_decision_audit(pairs)
         shutil.rmtree(output_dir, ignore_errors=True)
@@ -1442,7 +1144,7 @@ class Handler(BaseHTTPRequestHandler):
         if path.startswith("/api/"):
             comparison_get = (
                 path in ("/api/v1/session", "/api/v1/items/types", "/api/v1/items/compare/runs")
-                or re.fullmatch(r"/api/v1/items/compare/[0-9a-f]{32}(?:/groups|/assignments/template|/merge-plan)?", path)
+                or re.fullmatch(r"/api/v1/items/compare/[0-9a-f]{32}(?:/groups|/merge-plan)?", path)
             )
             if not comparison_get:
                 self.send_json(404, {"error": "Esta aplicación está habilitada solo para comparar descripciones."})
@@ -1473,7 +1175,8 @@ class Handler(BaseHTTPRequestHandler):
             decision_filter = query.get("decision", ["pending"])[0]
             if decision_filter not in ("pending", "unify", "skip", "manual", "all"):
                 decision_filter = "pending"
-            self.items_compare_groups(groups_match.group(1), page, decision_filter)
+            search = query.get("q", [""])[0][:100]
+            self.items_compare_groups(groups_match.group(1), page, decision_filter, search)
             return
         merge_plan_match = re.fullmatch(r"/api/v1/items/compare/([0-9a-f]{32})/merge-plan", path)
         if merge_plan_match:
@@ -1489,23 +1192,6 @@ class Handler(BaseHTTPRequestHandler):
             self.send_header("Content-Disposition", f"attachment; filename=SIS_ITEMS_PLAN_EMPATES_{merge_plan_match.group(1)}.xlsx")
             self.send_header("Content-Length", str(len(contents)))
             self.send_header("Cache-Control", "no-store")
-            self.send_header("X-Content-Type-Options", "nosniff")
-            self.end_headers()
-            self.wfile.write(contents)
-            return
-        assignment_template_match = re.fullmatch(r"/api/v1/items/compare/([0-9a-f]{32})/assignments/template", path)
-        if assignment_template_match:
-            if request_context.username.casefold() != COMPARISON_RUNNER_USER:
-                self.send_json(403, {"error": "Solo la cuenta responsable puede descargar la plantilla."})
-                return
-            contents = assignment_workbook(assignment_template_match.group(1))
-            if contents is None:
-                self.send_json(404, {"error": "La corrida no está disponible."})
-                return
-            self.send_response(200)
-            self.send_header("Content-Type", "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")
-            self.send_header("Content-Disposition", f"attachment; filename=SIS_ITEMS_ASIGNACIONES_{assignment_template_match.group(1)}.xlsx")
-            self.send_header("Content-Length", str(len(contents)))
             self.send_header("X-Content-Type-Options", "nosniff")
             self.end_headers()
             self.wfile.write(contents)
@@ -1571,19 +1257,15 @@ class Handler(BaseHTTPRequestHandler):
         with items_jobs_lock:
             if job.get("state") == "completed":
                 refresh_pair_decisions(job["results"])
-                refresh_pair_assignments(job_id, job["results"])
             response = {key: value for key, value in job.items() if key != "results"}
             if job.get("state") == "completed":
                 page_size = 200
                 filters = filters or {}
                 filtered = []
                 can_manage = request_context.username.casefold() == COMPARISON_RUNNER_USER
-                visible_pairs = [pair for pair in job["results"] if can_manage or
-                                 (pair.get("assignment") or {}).get("assigned_to", "").casefold() == request_context.username.casefold()]
+                visible_pairs = job["results"]
                 resolved_count = sum(1 for pair in visible_pairs if pair.get("decision") in ("same", "different"))
                 for index, pair in enumerate(job["results"]):
-                    if not can_manage and (pair.get("assignment") or {}).get("assigned_to", "").casefold() != request_context.username.casefold():
-                        continue
                     if filters.get("decision") not in (None, "", "all") and (pair.get("decision") or "pending") != filters["decision"]:
                         continue
                     matches = True
@@ -1615,7 +1297,7 @@ class Handler(BaseHTTPRequestHandler):
                 })
         self.send_json(200, response)
 
-    def items_compare_groups(self, run_id, page=1, decision_filter="pending"):
+    def items_compare_groups(self, run_id, page=1, decision_filter="pending", search=""):
         if comparison_run_state(run_id) in (None, "deleted"):
             self.send_json(404, {"error": "La corrida no existe o fue retirada del historial."})
             return
@@ -1623,11 +1305,11 @@ class Handler(BaseHTTPRequestHandler):
         if run is None or run.get("state") != "completed":
             self.send_json(404, {"error": "La corrida no está lista para revisar grupos."})
             return
-        refresh_pair_assignments(run_id, run["results"])
         groups = build_comparison_groups(run_id, run["results"], run.get("auto_same_threshold", 94))
         attach_group_decisions(run_id, groups)
         username = request_context.username
         can_manage = username.casefold() == COMPARISON_RUNNER_USER
+        search_terms = normalize_item_description(search).split()
         visible = []
         for group in groups:
             best_link_score = {}
@@ -1640,16 +1322,11 @@ class Handler(BaseHTTPRequestHandler):
                 -best_link_score.get(item_pk_tuple(member["pk"]), 0),
                 item_pk_tuple(member["pk"]),
             ))
-            assignees = [(link.get("assignment") or {}).get("assigned_to") for link in group["links"]]
-            consistent_assignment = bool(assignees) and all(
-                assignee and assignee.casefold() == assignees[0].casefold() for assignee in assignees
-            )
-            group["assigned_to"] = assignees[0] if consistent_assignment else None
-            group["assignment_complete"] = consistent_assignment
-            group["assigned_by"] = (group["links"][0].get("assignment") or {}).get("assigned_by") if consistent_assignment else None
-            group["assigned_at"] = (group["links"][0].get("assignment") or {}).get("assigned_at") if consistent_assignment else None
-            group["can_review"] = consistent_assignment and assignees[0].casefold() == username.casefold()
-            if can_manage or (consistent_assignment and assignees[0].casefold() == username.casefold()):
+            # Cualquier usuario Oracle puede decidir; solo el administrador
+            # puede reabrir decisiones guardadas o cambiar un maestro ya elegido.
+            group["can_review"] = True
+            group["can_reopen"] = can_manage
+            if group_matches_search(group, search_terms):
                 visible.append(group)
         has_confirmed_selection = lambda group: bool(group.get("subgroups"))
         has_pending_members = lambda group: bool(group.get("pending_keys"))
@@ -1677,8 +1354,11 @@ class Handler(BaseHTTPRequestHandler):
             return
         start = (page - 1) * page_size
         page_groups = []
+        checked_at, checked_by, transaction_counts = load_item_transactions(run_id)
         for group in filtered[start:start + page_size]:
             group.pop("member_keys", None)
+            for member in group["members"]:
+                member["transactions"] = item_transactions(checked_at, transaction_counts, member["pk"])
             page_groups.append(group)
         self.send_json(200, {
             "id": run_id, "tipo": run["tipo"], "auto_same_threshold": run.get("auto_same_threshold", 94),
@@ -1687,8 +1367,29 @@ class Handler(BaseHTTPRequestHandler):
             "group_unify": counts["unify"], "group_manual": counts["manual"],
             "group_skip": counts["skip"],
             "subgroup_total": sum(len(group.get("subgroups", [])) for group in visible),
-            "hidden_assignment_groups": len(groups) - len(visible),
+            "search": search, "group_count_all": len(groups),
+            "transactions_checked_at": checked_at, "transactions_checked_by": checked_by,
         })
+
+    def refresh_item_transactions(self, run_id):
+        if request_context.username.casefold() != COMPARISON_RUNNER_USER:
+            self.send_json(403, {"error": "Solo la cuenta responsable puede consultar las transacciones."})
+            return
+        run = load_comparison_run(run_id)
+        if run is None or run.get("state") != "completed":
+            self.send_json(404, {"error": "La corrida no está disponible."})
+            return
+        if not transactions_snapshot_lock.acquire(blocking=False):
+            self.send_json(409, {"error": "Ya hay una consulta de transacciones en curso."})
+            return
+        try:
+            result = snapshot_item_transactions(run_id, run["tipo"], request_context.credentials, request_context.username)
+        except oracledb.Error:
+            self.send_json(503, {"error": "No se pudo consultar SIS.TRANSACCIONES con tu usuario Oracle."})
+            return
+        finally:
+            transactions_snapshot_lock.release()
+        self.send_json(200, result)
 
     def save_items_compare_group_decision(self, run_id, payload):
         if comparison_run_state(run_id) != "completed":
@@ -1704,16 +1405,15 @@ class Handler(BaseHTTPRequestHandler):
         if run is None:
             self.send_json(404, {"error": "No se encontró la corrida."})
             return
-        refresh_pair_assignments(run_id, run["results"])
         groups = build_comparison_groups(run_id, run["results"], run.get("auto_same_threshold", 94))
         group = next((candidate for candidate in groups if candidate["id"] == group_id), None)
         if group is None:
             self.send_json(404, {"error": "El grupo ya no coincide con los candidatos de la corrida."})
             return
         username = request_context.username
-        assignees = [(link.get("assignment") or {}).get("assigned_to") for link in group["links"]]
-        if not assignees or any(not assignee or assignee.casefold() != username.casefold() for assignee in assignees):
-            self.send_json(403, {"error": "El grupo completo debe estar asignado a tu usuario Oracle."})
+        is_admin = username.casefold() == COMPARISON_RUNNER_USER
+        if decision == "pending" and not is_admin:
+            self.send_json(403, {"error": "Solo el administrador puede reabrir decisiones guardadas."})
             return
         minimum_members = 2 if decision == "unify" else 1
         if not isinstance(member_pks, list) or len(member_pks) < minimum_members:
@@ -1790,10 +1490,16 @@ class Handler(BaseHTTPRequestHandler):
                 else:
                     subgroup_id = existing_id
             if decision != "pending":
-                rows = db.execute("SELECT group_id,decision,members_json FROM item_group_decisions WHERE run_id=? AND source_group_id=?", (run_id, group_id)).fetchall()
-                for existing_id, existing_decision, existing_json in rows:
+                rows = db.execute("SELECT group_id,decision,members_json,canonical_pk FROM item_group_decisions WHERE run_id=? AND source_group_id=?", (run_id, group_id)).fetchall()
+                for existing_id, existing_decision, existing_json, existing_canonical in rows:
                     existing_keys = {item_pk_tuple(pk) for pk in json.loads(existing_json)}
                     if decision == "unify" and existing_decision == "unify" and existing_keys == set(selected_keys):
+                        # Elegir el maestro de un subgrupo que no lo tiene es
+                        # parte del trabajo de cualquiera; cambiar uno ya
+                        # elegido es reabrir una decisión ajena.
+                        if existing_canonical and item_pk_tuple(json.loads(existing_canonical)) != canonical_tuple and not is_admin:
+                            self.send_json(403, {"error": "Solo el administrador puede cambiar un maestro ya elegido."})
+                            return
                         # Mismo subgrupo (p. ej. cambio de maestro). Tras una
                         # reapertura parcial su id ya no coincide con el hash
                         # de sus miembros, así que se conserva el id guardado.
@@ -1892,10 +1598,8 @@ class Handler(BaseHTTPRequestHandler):
         if pair is None:
             self.send_json(404, {"error": "No se encontró ese candidato en la comparación guardada."})
             return
-        refresh_pair_assignments(job_id, [pair])
-        assigned_to = (pair.get("assignment") or {}).get("assigned_to", "")
-        if not assigned_to or assigned_to.casefold() != request_context.username.casefold():
-            self.send_json(403, {"error": "Este par no está asignado a tu usuario Oracle."})
+        if request_context.username.casefold() != COMPARISON_RUNNER_USER:
+            self.send_json(403, {"error": "Las decisiones se registran desde la revisión por grupos."})
             return
         try:
             saved = save_item_decision(pair, decision, keep, job_id)
@@ -1917,9 +1621,9 @@ class Handler(BaseHTTPRequestHandler):
         route = urlsplit(self.path).path
         decision_match = re.fullmatch(r"/api/v1/items/compare/([0-9a-f]{32})/decisions", route)
         group_decision_match = re.fullmatch(r"/api/v1/items/compare/([0-9a-f]{32})/groups/decisions", route)
-        assignment_import_match = re.fullmatch(r"/api/v1/items/compare/([0-9a-f]{32})/assignments/import", route)
+        transactions_match = re.fullmatch(r"/api/v1/items/compare/([0-9a-f]{32})/transactions", route)
         allowed_routes = ("/api/v1/login", "/api/v1/logout", "/api/v1/items/compare")
-        if route not in allowed_routes and decision_match is None and group_decision_match is None and assignment_import_match is None:
+        if route not in allowed_routes and decision_match is None and group_decision_match is None and transactions_match is None:
             self.send_json(404, {"error": "Ruta no encontrada."})
             return
         # La sesión se comprueba antes de leer el cuerpo: sin autenticar solo
@@ -1930,15 +1634,12 @@ class Handler(BaseHTTPRequestHandler):
             return
         try:
             length = int(self.headers.get("Content-Length", "0"))
-            if route == "/api/v1/login":
-                limit = LOGIN_BODY_LIMIT
-            else:
-                limit = 20 * 1024 * 1024 if assignment_import_match else 131072
-            if length < 0 or length > limit or (assignment_import_match and length == 0):
+            limit = LOGIN_BODY_LIMIT if route == "/api/v1/login" else 131072
+            if length < 0 or length > limit:
                 self.send_json(413, {"error": "Solicitud demasiado grande."})
                 return
             body = self.rfile.read(length)
-            payload = {} if assignment_import_match or not body else json.loads(body)
+            payload = {} if not body else json.loads(body)
             if not isinstance(payload, dict):
                 raise ValueError("el cuerpo debe ser un objeto JSON")
         except (ValueError, json.JSONDecodeError):
@@ -1994,19 +1695,8 @@ class Handler(BaseHTTPRequestHandler):
             except sqlite3.Error:
                 self.send_json(503, {"error": "No se pudo guardar la decisión del grupo en SQLite."})
             return
-        if assignment_import_match:
-            if request_context.username.casefold() != COMPARISON_RUNNER_USER:
-                self.send_json(403, {"error": "Solo la cuenta responsable puede cargar asignaciones."})
-                return
-            try:
-                result = import_assignment_workbook(assignment_import_match.group(1), body, request_context.username)
-            except ValueError as error:
-                self.send_json(400, {"error": str(error)})
-                return
-            except sqlite3.Error:
-                self.send_json(503, {"error": "No se pudo guardar la asignación en SQLite."})
-                return
-            self.send_json(200, result)
+        if transactions_match:
+            self.refresh_item_transactions(transactions_match.group(1))
             return
         if route == "/api/v1/items/compare":
             if request_context.username.casefold() != COMPARISON_RUNNER_USER:
