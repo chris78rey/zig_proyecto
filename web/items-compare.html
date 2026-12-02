@@ -11,7 +11,7 @@
     <main class="page-shell compare-shell">
       <div class="page-toolbar"><span class="back-link">Comparación de descripciones · SIS.ITEMS</span><button id="logout-button" class="logout-button" type="button">Cerrar sesión</button></div>
       <a class="review-window-link" href="/items/review" target="_blank" rel="noopener">Abrir ventana de revisión para expertos ↗</a>
-      <p id="review-only-banner" class="review-only-banner" hidden><span id="review-banner-text">VENTANA DE EXPERTOS · Corridas guardadas y revisión por grupos</span><button id="change-run" class="secondary-button" type="button" hidden>Elegir otra corrida</button></p>
+      <p id="review-only-banner" class="review-only-banner" hidden><span id="review-banner-text">VENTANA DE EXPERTOS · Comparaciones guardadas y revisión por grupos</span><button id="change-run" class="secondary-button" type="button" hidden>Elegir otra comparación</button></p>
       <section id="runner-panel" class="panel">
         <p class="eyebrow">REVISIÓN HUMANA · SOLO LECTURA</p>
         <h1>Comparar descripciones</h1>
@@ -26,10 +26,10 @@
           <p class="hint">El puntaje ordena candidatos; no significa que sean duplicados confirmados.</p>
           <label for="auto-same-threshold">Sugerir «Mismo artículo» desde <output id="auto-same-threshold-value">94</output>%</label>
           <input id="auto-same-threshold" type="range" min="70" max="100" step="1" value="94" />
-          <p class="hint">Debe ser igual o mayor a «Similitud mínima». Solo Christian Ruiz configura este valor; se guarda en la corrida y no registra decisiones automáticamente.</p>
+          <p class="hint">Debe ser igual o mayor a «Similitud mínima». Solo Christian Ruiz configura este valor; se guarda en la comparación y no registra decisiones automáticamente.</p>
           <button id="compare-button" type="submit" disabled>Buscar descripciones parecidas</button>
         </form>
-        <p id="reviewer-notice" class="review-note" hidden>Estás en modo de revisión: puedes abrir las corridas guardadas y registrar decisiones. La creación de corridas corresponde a Christian Ruiz.</p>
+        <p id="reviewer-notice" class="review-note" hidden>Estás en modo de revisión: puedes abrir las comparaciones guardadas y registrar decisiones. La creación de comparaciones corresponde a Christian Ruiz.</p>
 
         <section id="compare-status" class="status-card" aria-live="polite" hidden>
           <strong id="status-title">Preparando comparación…</strong>
@@ -38,8 +38,8 @@
         </section>
         <p id="error-message" class="error-message" role="alert" hidden></p>
         <section class="saved-runs" aria-labelledby="saved-runs-title">
-          <div class="saved-runs-heading"><h2 id="saved-runs-title">Corridas guardadas</h2><button id="refresh-runs" class="secondary-button" type="button">Actualizar</button></div>
-          <p>Abre una corrida para que los expertos confirmen grupos de artículos iguales.</p>
+          <div class="saved-runs-heading"><h2 id="saved-runs-title">Comparaciones guardadas</h2><button id="refresh-runs" class="secondary-button" type="button">Actualizar</button></div>
+          <p>Abre una comparación para que los expertos confirmen grupos de artículos iguales.</p>
           <div id="saved-runs-list" class="saved-runs-list" aria-live="polite">Cargando historial…</div>
         </section>
       </section>
@@ -80,7 +80,7 @@
             <div class="assignment-downloads">
               <a id="merge-plan-template" class="download-link" download>Descargar reporte de empates</a>
               <button id="blocking-report" type="button" class="download-link transactions-refresh" title="Excel con los artículos de todo el tipo sin transacciones, con precio o costo en 0, sin movimiento reciente o con stock sin transacciones. No modifica Oracle.">Descargar candidatos a bloqueo</button>
-              <button id="transactions-refresh" type="button" class="download-link transactions-refresh" title="Cuenta en SIS.TRANSACCIONES los movimientos de cada artículo de la corrida y guarda los valores de este momento. No modifica Oracle.">Consultar transacciones</button>
+              <button id="transactions-refresh" type="button" class="download-link transactions-refresh" title="Cuenta en SIS.TRANSACCIONES los movimientos de cada artículo de la comparación y guarda los valores de este momento. No modifica Oracle.">Consultar transacciones</button>
             </div>
           </section>
           <div class="groups-heading">
@@ -90,6 +90,7 @@
           <form id="group-filters" class="group-filters">
             <label class="group-search">Buscar<input name="q" type="search" maxlength="100" placeholder="Descripción, código o nombre de sección (ej.: guante 7, odontológico)" autocomplete="off"></label>
             <label class="group-section">Sección<select name="section"><option value="">Todas las secciones</option><option value="mixed">Grupos entre secciones distintas</option></select></label>
+            <label class="group-section">Subsección<select name="subsection" disabled><option value="">Todas las subsecciones</option></select></label>
             <label>Estado del grupo<select name="decision"><option value="pending" selected>Pendientes</option><option value="all">Todos</option><option value="unify">Mismo artículo</option><option value="skip">No empatar</option></select></label>
             <button type="submit">Buscar</button>
           </form>
@@ -186,7 +187,7 @@
         if (!response.ok) throw new Error(body.error || "No se pudo guardar la decisión.");
         return body;
       };
-      // Avance de la corrida completa; sigue visible dentro de un grupo.
+      // Avance de la comparación completa; sigue visible dentro de un grupo.
       const progressPanel = document.createElement("section");
       progressPanel.className = "review-progress";
       progressPanel.hidden = true;
@@ -198,8 +199,11 @@
       groupSummary.before(progressPanel);
       // Sección elegida: se recuerda por tipo en este navegador.
       let sectionRestoredFor = null;
+      let subsectionRestoredFor = null;
       const sectionStorageKey = tipo => `itemsReviewSection:${tipo}`;
+      const subsectionStorageKey = (tipo, section) => `itemsReviewSubsection:${tipo}:${section}`;
       const sectionSelect = () => groupFilters.elements.section;
+      const subsectionSelect = () => groupFilters.elements.subsection;
       function renderSectionOptions(body) {
         const select = sectionSelect();
         const chosen = select.value;
@@ -209,14 +213,34 @@
           select.add(new Option(`${entry.code} · ${entry.name || "Sin nombre"} — faltan ${number(entry.groups_pending)} de ${number(entry.groups_total)}`, entry.code));
         }
         select.value = [...select.options].some(option => option.value === chosen) ? chosen : "";
+        // Subsecciones: solo las de la sección elegida.
+        const subselect = subsectionSelect();
+        const chosenSub = subselect.value;
+        while (subselect.options.length > 1) subselect.remove(1);
+        for (const entry of body.subsections || []) {
+          subselect.add(new Option(`${entry.code} · ${entry.name || "Sin nombre"} — faltan ${number(entry.groups_pending)} de ${number(entry.groups_total)}`, entry.code));
+        }
+        subselect.disabled = !select.value || select.value === "mixed";
+        subselect.value = [...subselect.options].some(option => option.value === chosenSub) ? chosenSub : "";
       }
+      // Restaura primero la sección y, en la respuesta siguiente, su subsección.
       function restoreSavedSection(body) {
-        if (sectionRestoredFor === currentJobId) return false;
-        sectionRestoredFor = currentJobId;
-        const saved = localStorage.getItem(sectionStorageKey(body.tipo)) || "";
         const select = sectionSelect();
-        if (!saved || select.value === saved || ![...select.options].some(option => option.value === saved)) return false;
-        select.value = saved;
+        if (sectionRestoredFor !== currentJobId) {
+          sectionRestoredFor = currentJobId;
+          const saved = localStorage.getItem(sectionStorageKey(body.tipo)) || "";
+          if (saved && select.value !== saved && [...select.options].some(option => option.value === saved)) {
+            select.value = saved;
+            return true;
+          }
+        }
+        const subKey = `${currentJobId}:${select.value}`;
+        if (!select.value || select.value === "mixed" || subsectionRestoredFor === subKey) return false;
+        subsectionRestoredFor = subKey;
+        const savedSub = localStorage.getItem(subsectionStorageKey(body.tipo, select.value)) || "";
+        const subselect = subsectionSelect();
+        if (!savedSub || subselect.value === savedSub || ![...subselect.options].some(option => option.value === savedSub)) return false;
+        subselect.value = savedSub;
         return true;
       }
       const showProgress = (progress, body = {}) => {
@@ -240,6 +264,10 @@
         if (sectionCode && sectionEntry) {
           const label = sectionEntry.label || `Sección ${sectionEntry.code} ${sectionEntry.name || ""}`.trim();
           progressDetail.textContent += ` — ${label}: faltan ${number(sectionEntry.groups_pending)} de ${number(sectionEntry.groups_total)} grupos`;
+        }
+        const subsectionEntry = body.subsection ? (body.subsections || []).find(entry => entry.code === body.subsection) : null;
+        if (subsectionEntry) {
+          progressDetail.textContent += ` — Subsección ${subsectionEntry.code} ${subsectionEntry.name || ""}: faltan ${number(subsectionEntry.groups_pending)} de ${number(subsectionEntry.groups_total)} grupos`;
         }
       };
       const formatSince = value => new Date(value).toLocaleTimeString("es-EC", { hour: "2-digit", minute: "2-digit" });
@@ -892,7 +920,8 @@
           const search = groupFilters.elements.q.value.trim();
           const focus = focusedGroupId ? `&group=${focusedGroupId}` : "";
           const sectionFilter = groupFilters.elements.section.value;
-          const response = await fetch(`/api/v1/items/compare/${currentJobId}/groups?page=${focusedGroupId ? 1 : page}&decision=${encodeURIComponent(decision)}&q=${encodeURIComponent(search)}&section=${encodeURIComponent(sectionFilter)}${focus}`);
+          const subsectionFilter = sectionFilter && sectionFilter !== "mixed" ? groupFilters.elements.subsection.value : "";
+          const response = await fetch(`/api/v1/items/compare/${currentJobId}/groups?page=${focusedGroupId ? 1 : page}&decision=${encodeURIComponent(decision)}&q=${encodeURIComponent(search)}&section=${encodeURIComponent(sectionFilter)}&subsection=${encodeURIComponent(subsectionFilter)}${focus}`);
           const body = await response.json();
           if (generation !== groupsGeneration) return;
           // La página pudo desaparecer al cerrar su último grupo.
@@ -910,7 +939,7 @@
             : " · transacciones sin consultar";
           resultsCount.textContent = `${number(body.group_total)} grupos`;
           groupsList.replaceChildren();
-          if (!body.groups.length) groupsList.append(text("p", "empty-results", "No hay grupos para este filtro. Prueba con otro estado o revisa el umbral de similitud de la corrida."));
+          if (!body.groups.length) groupsList.append(text("p", "empty-results", "No hay grupos para este filtro. Prueba con otro estado o revisa el umbral de similitud de la comparación."));
           for (const group of body.groups) groupsList.append(renderGroup(group));
           groupsPageLabel.textContent = `Página ${body.page} de ${body.page_count}`;
           groupsPrevious.disabled = body.page <= 1;
@@ -995,6 +1024,15 @@
       groupFilters.addEventListener("submit", event => { event.preventDefault(); loadGroups(1); });
       groupFilters.elements.section.addEventListener("change", () => {
         if (lastGroupsTipo) localStorage.setItem(sectionStorageKey(lastGroupsTipo), groupFilters.elements.section.value);
+        // Otra sección: se vuelve a "todas las subsecciones" salvo que haya una guardada para ella.
+        subsectionSelect().value = "";
+        subsectionRestoredFor = null;
+        loadGroups(1);
+      });
+      groupFilters.elements.subsection.addEventListener("change", () => {
+        const section = groupFilters.elements.section.value;
+        if (lastGroupsTipo && section) localStorage.setItem(subsectionStorageKey(lastGroupsTipo, section), groupFilters.elements.subsection.value);
+        subsectionRestoredFor = `${currentJobId}:${section}`;
         loadGroups(1);
       });
       const blockingReport = document.querySelector("#blocking-report");
@@ -1030,7 +1068,7 @@
           const response = await fetch(`/api/v1/items/compare/${currentJobId}/transactions`, { method: "POST" });
           const body = await response.json();
           if (!response.ok) throw new Error(body.error || "No se pudieron consultar las transacciones.");
-          groupFeedback.textContent = `Transacciones consultadas: ${number(body.items_with_transactions)} de ${number(body.items_total)} artículos de la corrida tienen movimientos. Los valores quedan fijos hasta la próxima consulta.`;
+          groupFeedback.textContent = `Transacciones consultadas: ${number(body.items_with_transactions)} de ${number(body.items_total)} artículos de la comparación tienen movimientos. Los valores quedan fijos hasta la próxima consulta.`;
           groupFeedback.hidden = false;
           await loadGroups(currentGroupPage);
         } catch (error) {
@@ -1069,7 +1107,7 @@
             setTimeout(() => poll(job, failures + 1), 1200 * 2 ** failures);
             return;
           }
-          errorMessage.textContent = `${error.message} La comparación puede seguir en curso; revisa las corridas guardadas en unos minutos.`;
+          errorMessage.textContent = `${error.message} La comparación puede seguir en curso; revisa las comparaciones guardadas en unos minutos.`;
           errorMessage.hidden = false;
           finishComparison();
           return;
@@ -1109,14 +1147,14 @@
 
       async function loadSavedRuns() {
         const list = document.querySelector("#saved-runs-list");
-        list.replaceChildren(text("p", "", "Cargando corridas guardadas…"));
+        list.replaceChildren(text("p", "", "Cargando comparaciones guardadas…"));
         try {
           const response = await fetch("/api/v1/items/compare/runs");
           const body = await response.json();
           if (!response.ok) throw new Error(body.error || "No se pudo cargar el historial.");
           list.replaceChildren();
           if (!body.runs.length) {
-            list.append(text("p", "", "Aún no hay corridas guardadas."));
+            list.append(text("p", "", "Aún no hay comparaciones guardadas."));
             return;
           }
           for (const run of body.runs) {
@@ -1134,14 +1172,14 @@
               const remove = document.createElement("button");
               remove.type = "button";
               remove.className = "delete-run-button";
-              remove.textContent = "Borrar corrida";
+              remove.textContent = "Borrar comparación";
               remove.addEventListener("click", async () => {
-                if (!window.confirm(`¿Retirar la corrida de tipo ${run.tipo} creada por ${run.created_by}? Se ocultará del historial; las decisiones y la auditoría se conservarán.`)) return;
+                if (!window.confirm(`¿Retirar la comparación de tipo ${run.tipo} creada por ${run.created_by}? Se ocultará del historial; las decisiones y la auditoría se conservarán.`)) return;
                 remove.disabled = true;
                 try {
                   const response = await fetch(`/api/v1/items/compare/runs/${run.id}`, { method: "DELETE" });
                   const result = await response.json();
-                  if (!response.ok) throw new Error(result.error || "No se pudo borrar la corrida.");
+                  if (!response.ok) throw new Error(result.error || "No se pudo borrar la comparación.");
                   row.remove();
                 } catch (error) {
                   window.alert(error.message);
@@ -1184,8 +1222,8 @@
           const query = new URLSearchParams({ page: "1", decision: filterForm.elements.decision.value });
           const response = await fetch(`/api/v1/items/compare/${encodeURIComponent(runId)}?${query}`);
           const run = await response.json();
-          if (!response.ok) throw new Error(run.error || "No se pudo abrir la corrida.");
-          if (run.state !== "completed") throw new Error(`La corrida aún no está lista (${run.state}).`);
+          if (!response.ok) throw new Error(run.error || "No se pudo abrir la comparación.");
+          if (run.state !== "completed") throw new Error(`La comparación aún no está lista (${run.state}).`);
           currentJobId = run.id;
           currentAutoSameThreshold = Number(run.auto_same_threshold ?? 94);
           mergePlanTemplate.href = `/api/v1/items/compare/${run.id}/merge-plan`;
@@ -1193,7 +1231,7 @@
           document.querySelector("#review-banner-text").textContent = `REVISIÓN · TIPO ${run.tipo} · creada por ${run.created_by} · sugerir mismo desde ${run.auto_same_threshold ?? 94}% · ${new Date(run.created_at).toLocaleString("es-EC")}`;
           document.querySelector("#change-run").hidden = false;
           statusCard.hidden = false;
-          statusTitle.textContent = `Corrida guardada · ${run.created_by}`;
+          statusTitle.textContent = `Comparación guardada · ${run.created_by}`;
           statusMessage.textContent = `${new Date(run.created_at).toLocaleString("es-EC")} · ${number(run.rows_processed)} registros procesados.`;
           progress.value = 100;
           showResults(run);
@@ -1236,8 +1274,8 @@
         form.hidden = true;
         document.querySelector("#reviewer-notice").hidden = true;
         document.querySelector("#review-only-banner").hidden = false;
-        document.querySelector("#runner-panel").querySelector("h1").textContent = "Corridas para revisar";
-        document.querySelector("#runner-panel").querySelector(".intro").textContent = "Abre una corrida guardada para revisar y decidir sobre sus pares.";
+        document.querySelector("#runner-panel").querySelector("h1").textContent = "Comparaciones para revisar";
+        document.querySelector("#runner-panel").querySelector(".intro").textContent = "Abre una comparación guardada para revisar y decidir sobre sus pares.";
         roleReady = loadSessionRole().then(() => loadSavedRuns());
       } else {
         roleReady = loadSessionRole().then(canRun => { if (canRun) loadTypes(); loadSavedRuns(); });

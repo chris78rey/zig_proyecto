@@ -25,20 +25,20 @@ valida usuario y contraseña con Oracle. La cookie de sesión es `HttpOnly`, la
 sesión y credenciales viven solo en memoria del servidor, y SQLite conserva las
 decisiones con usuario y fecha, nunca la contraseña.
 
-Cada corrida de comparación se guarda en SQLite con su creador, tipo, umbral,
-candidatos y estado. La lista «Corridas guardadas» permite que otros usuarios
-Oracle abran la corrida después de reiniciar el servidor. Los cambios se
+Cada comparación se guarda en SQLite con su creador, tipo, umbral,
+candidatos y estado. La lista «Comparaciones guardadas» permite que otros usuarios
+Oracle abran la comparación después de reiniciar el servidor. Los cambios se
 conservan como eventos de auditoría con responsable y fecha.
 `/items/compare` es la ventana de ejecución; por defecto, solo `christian_ruiz`
-puede iniciar corridas. El usuario se configura mediante
-`ITEMS_COMPARE_RUNNER_USER`. Al terminar, la corrida ofrece abrir `/items/review`
+puede iniciar comparaciones. El usuario se configura mediante
+`ITEMS_COMPARE_RUNNER_USER`. Al terminar, la comparación ofrece abrir `/items/review`
 en otra pestaña. Esa vista muestra los grupos guardados a lo ancho de la ventana.
-Christian puede ver todos los grupos y retirar corridas. El retiro las oculta del
+Christian puede ver todos los grupos y retirar comparaciones. El retiro las oculta del
 historial activo y guarda responsable y fecha; conserva candidatos y auditoría
 en SQLite.
 
 No hay asignación previa. Cualquier usuario Oracle que inicie sesión ve todas
-las corridas completadas y todos sus grupos, y puede confirmar subgrupos, elegir
+las comparaciones completadas y todos sus grupos, y puede confirmar subgrupos, elegir
 el maestro de un subgrupo que aún no lo tiene o marcar artículos como «No
 empatar». Para encontrar lo que conoce, cada persona busca por texto de la
 descripción, código o sección; la búsqueda ignora mayúsculas, acentos y
@@ -47,19 +47,22 @@ grupo. Cada decisión guarda su autor y fecha, y queda en el historial de
 auditoría. Solo el administrador (`ITEMS_COMPARE_RUNNER_USER`) puede reabrir
 subgrupos, reactivar artículos marcados «No empatar» o cambiar un maestro ya
 elegido; el servidor verifica estas reglas al guardar. Las asignaciones de
-corridas anteriores se conservan en SQLite como historial, pero ya no se usan.
+comparaciones anteriores se conservan en SQLite como historial, pero ya no se usan.
 `SBS_SCC_CODIGO` y `SBS_CODIGO` son la sección y la subsección del catálogo;
 sus nombres se leen de `SIS.SECCIONES` y `SIS.SUBSECCIONES` (solo lectura, en
 memoria 30 minutos). Cada tarjeta muestra «sección › subsección» con código y
 nombre. El filtro «Sección» deja trabajar por área: cada opción indica cuántos
 grupos le faltan, y la opción «Grupos entre secciones distintas» reúne los
 grupos que mezclan secciones, que también llevan una marca en su encabezado.
+Al elegir una sección se habilita el filtro «Subsección», con las subsecciones
+de esa sección y lo que le falta a cada una; el avance muestra también la
+subsección elegida. Cada filtro tiene su opción «Todas».
 Un grupo entre secciones cuenta en cada sección que toca. La búsqueda encuentra
 también por nombre de sección o subsección. La sección elegida se recuerda por
-tipo en el navegador de cada persona. Los reportes de empates y de candidatos a
+tipo, y la subsección por sección, en el navegador de cada persona. Los reportes de empates y de candidatos a
 bloqueo incluyen los nombres de sección y subsección.
 
-Sobre la lista hay un indicador de avance de toda la corrida: «Faltan X de Y
+Sobre la lista hay un indicador de avance de toda la comparación: «Faltan X de Y
 grupos por revisar», con barra de progreso, porcentaje, artículos pendientes y
 subgrupos confirmados que aún no tienen maestro. Un grupo cuenta como revisado
 cuando ningún artículo queda pendiente (todos están en un subgrupo confirmado o
@@ -102,7 +105,7 @@ Christian puede descargar el reporte Excel de empates. Al generarlo se leen de
 `SIS.ITEMS` (solo lectura) el `USO` y el stock actuales de cada artículo; si
 Oracle no responde, el reporte sale igual sin esas columnas. Hojas:
 
-- `Resumen`: corrida, fecha, quién lo generó, fecha de la foto de
+- `Resumen`: comparación, fecha, quién lo generó, fecha de la foto de
   transacciones y conteos (orígenes a empatar, sin transacciones, con stock, ya
   con `USO = P`, subgrupos sin maestro y no empatables).
 - `Empates a realizar`: cada clave origen con su clave maestra, los campos
@@ -118,21 +121,21 @@ La interpretación de `USO = A / P` como activo / pasivo se deduce de los datos
 y está pendiente de confirmar. El archivo es un plan de trabajo y no ejecuta
 cambios en Oracle.
 
-Christian configura por corrida el porcentaje mínimo para sugerir «Mismo
+Christian configura por comparación el porcentaje mínimo para sugerir «Mismo
 artículo» (predeterminado 94 %, rango desde la similitud mínima hasta 100 %).
 El control no permite usar una sugerencia por debajo del mínimo de similitud y
-el servidor valida la misma regla. El umbral queda guardado con la corrida. Los
+el servidor valida la misma regla. El umbral queda guardado con la comparación. Los
 grupos y sus relaciones se ordenan por puntaje descendente; los artículos
 dentro del grupo se ordenan por su vínculo más fuerte.
 
 Cada tarjeta de artículo muestra cuántos movimientos tiene en
 `SIS.TRANSACCIONES` y la fecha del último, o «Sin transacciones» destacado. Es
-una foto: se toma al crear la corrida y queda fija; Christian puede volver a
+una foto: se toma al crear la comparación y queda fija; Christian puede volver a
 tomarla con «Consultar transacciones». La consulta solo lee Oracle (un conteo
-agrupado por artículo para el `TIPO` de la corrida) y guarda el resultado en
+agrupado por artículo para el `TIPO` de la comparación) y guarda el resultado en
 SQLite con fecha y responsable. El reporte de empates incluye las transacciones
 del origen y del maestro y la fecha de la consulta. Si la consulta falla al
-crear la corrida, esta se completa igual y las tarjetas no muestran el dato.
+crear la comparación, esta se completa igual y las tarjetas no muestran el dato.
 
 Cada tarjeta de artículo lleva una marca con los mismos criterios del reporte
 de candidatos a bloqueo: «Candidato fuerte a bloquear» (sin transacciones y con
@@ -142,7 +145,7 @@ bloquear todavía». El motivo aparece al pasar el cursor. Sin foto de
 transacciones solo se marca el valor en 0.
 
 El administrador puede descargar «Candidatos a bloqueo», un Excel que cubre
-todos los artículos del `TIPO` de la corrida, no solo los de los grupos. Lee
+todos los artículos del `TIPO` de la comparación, no solo los de los grupos. Lee
 `SIS.ITEMS` en el momento y usa la foto de transacciones, que ahora guarda todo
 el tipo; si la foto es anterior a este cambio, pide volver a consultarla. Tiene
 una hoja de resumen y cinco hojas, y un artículo puede aparecer en varias:
