@@ -35,15 +35,15 @@ y [escritura Parquet de Arrow C++](https://arrow.apache.org/docs/cpp/parquet.htm
 
 | Tipo compartido | Parquet previsto | Política |
 |---|---|---|
-| boolean | BOOLEAN | Conserva NULL según `Column.nullable`. |
+| boolean | BOOLEAN | Conserva NULL. Todos los campos se escriben como opcionales, sin importar `Column.nullable`. |
 | int64 | INT64 | Conserva NULL. |
 | float64 | DOUBLE | Conserva NULL. |
 | decimal / Oracle NUMBER | BYTE_ARRAY STRING | Se conserva el decimal textual tal como llega del adaptador, sin pasar por punto flotante. No se publica aún como DECIMAL lógico porque Oracle NUMBER puede no tener precisión/escala Parquet representables. |
 | utf8 / VARCHAR2 / CHAR / CLOB | BYTE_ARRAY STRING | CLOB solo cuando la fuente lo exponga como `utf8`; la fuente Oracle actual no lo mapea aún. |
 | binary / BLOB | BYTE_ARRAY | BLOB solo cuando la fuente lo exponga como `binary`; la fuente Oracle actual no lo mapea aún. |
 | date | INT32 DATE | Días desde epoch, calculados por el backend. |
-| timestamp | INT64 TIMESTAMP(NANOS, UTC) | Codificar instante UTC; sin zona, se interpreta con la política de sesión de la fuente, que debe quedar definida antes de integración. |
-| timestamp_with_timezone | INT64 TIMESTAMP(NANOS, UTC) | Aplicar el desplazamiento del valor y almacenar el instante UTC; Parquet no conserva el identificador/zona original. |
+| timestamp | INT64 TIMESTAMP(MICROS o NANOS, sin zona) | Conserva la hora de pared tal como la entrega Oracle (`isAdjustedToUTC=false`). MICROS cubre los años 1 a 9999; se usa NANOS solo si la columna declara más de 6 dígitos de fracción, y entonces una fecha fuera de 1677–2262 falla la exportación en vez de desbordarse. |
+| timestamp_with_timezone | INT64 TIMESTAMP(MICROS o NANOS, UTC) | Aplicar el desplazamiento del valor y almacenar el instante UTC; Parquet no conserva el identificador/zona original. Misma regla de unidad que `timestamp`. |
 | otro tipo | — | Rechazar antes de publicar cualquier archivo. |
 
 SQL NULL se representa con la definición de nulabilidad de la columna y el

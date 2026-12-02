@@ -18,7 +18,10 @@ pub const Annotation = enum {
     string,
     decimal,
     date,
-    timestamp_nanos_utc,
+    /// Hora de pared sin zona (DATE, TIMESTAMP).
+    timestamp_local,
+    /// Instante normalizado a UTC (TIMESTAMP WITH [LOCAL] TIME ZONE).
+    timestamp_utc,
 };
 
 pub const Field = struct {
@@ -44,8 +47,8 @@ pub fn field(column: types.Column) MappingError!Field {
         .utf8 => .{ .physical = .byte_array, .annotation = .string, .nullable = column.nullable },
         .binary => .{ .physical = .byte_array, .annotation = .none, .nullable = column.nullable },
         .date => .{ .physical = .int32, .annotation = .date, .nullable = column.nullable },
-        .timestamp => .{ .physical = .int64, .annotation = .timestamp_nanos_utc, .nullable = column.nullable },
-        .timestamp_with_timezone => .{ .physical = .int64, .annotation = .timestamp_nanos_utc, .nullable = column.nullable },
+        .timestamp => .{ .physical = .int64, .annotation = .timestamp_local, .nullable = column.nullable },
+        .timestamp_with_timezone => .{ .physical = .int64, .annotation = .timestamp_utc, .nullable = column.nullable },
         .decimal => .{ .physical = .byte_array, .annotation = .string, .nullable = column.nullable },
     };
 }

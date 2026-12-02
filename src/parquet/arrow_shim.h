@@ -8,7 +8,7 @@ extern "C" {
 typedef struct {
   int32_t type;       /* 0 bool, 1 int64, 2 float64, 3 decimal text, 4 utf8, 5 binary, 6 date, 7 timestamp, 8 zoned timestamp */
   int32_t nullable;
-  int32_t precision;
+  int32_t precision;  /* tipos 7 y 8: dígitos de fracción de segundo (0-9); >6 usa nanosegundos */
   int32_t scale;
   const char* name;
   uint64_t name_len;

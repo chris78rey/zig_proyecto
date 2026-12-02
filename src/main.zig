@@ -4,8 +4,26 @@ const models = @import("models");
 const parquet = @import("parquet");
 const runner = @import("export").runner;
 
-fn neverCancelled(_: *anyopaque) bool {
-    return false;
+var stop_requested = std.atomic.Value(bool).init(false);
+
+fn handleStopSignal(_: std.posix.SIG) callconv(.c) void {
+    stop_requested.store(true, .seq_cst);
+}
+
+fn stopRequested(_: *anyopaque) bool {
+    return stop_requested.load(.seq_cst);
+}
+
+/// Ctrl-C y SIGTERM cancelan la exportación de forma ordenada para que el
+/// runner aborte el destino y no quede un `.partial` huérfano.
+fn installStopHandlers() void {
+    const action = std.posix.Sigaction{
+        .handler = .{ .handler = handleStopSignal },
+        .mask = std.posix.sigemptyset(),
+        .flags = std.posix.SA.RESTART,
+    };
+    std.posix.sigaction(.INT, &action, null);
+    std.posix.sigaction(.TERM, &action, null);
 }
 const ProgressContext = struct { enabled: bool };
 fn publish(pointer: *anyopaque, event: runner.Event) void {
@@ -53,8 +71,13 @@ pub fn main(init: std.process.Init) !void {
         .max_rows = max_rows,
         .filter = filter,
     };
-    const connection = oracle.source.OracleSource.connect(init.gpa, config) catch |err| {
-        std.debug.print("Falló la conexión Oracle ({s}); no se inició la exportación.\n", .{@errorName(err)});
+    var connect_diagnostic = oracle.source.OracleDiagnostic{};
+    const connection = oracle.source.OracleSource.connectWithDiagnostic(init.gpa, config, &connect_diagnostic) catch |err| {
+        if (connect_diagnostic.message().len > 0) {
+            std.debug.print("Falló la conexión Oracle ({s}): {s}. No se inició la exportación.\n", .{ @errorName(err), connect_diagnostic.message() });
+        } else {
+            std.debug.print("Falló la conexión Oracle ({s}); no se inició la exportación.\n", .{@errorName(err)});
+        }
         return error.OracleConnectionFailed;
     };
     defer connection.destroy();
@@ -63,7 +86,8 @@ pub fn main(init: std.process.Init) !void {
     defer destination.deinit();
     var cancel_context: u8 = 0;
     var observer_context = ProgressContext{ .enabled = std.mem.eql(u8, init.environ_map.get("EXPORT_PROGRESS") orelse "0", "1") };
-    const cancellation = models.interfaces.Cancellation{ .context = &cancel_context, .is_cancelled_fn = neverCancelled };
+    installStopHandlers();
+    const cancellation = models.interfaces.Cancellation{ .context = &cancel_context, .is_cancelled_fn = stopRequested };
     const observer = runner.Observer{ .context = &observer_context, .publish_fn = publish };
     const table = models.types.TableRef{
         .schema = init.environ_map.get("ORACLE_SCHEMA") orelse "TABLEAU",
@@ -71,8 +95,12 @@ pub fn main(init: std.process.Init) !void {
     };
     const event = runner.run(connection.asSource(), destination.asDestination(), table, cancellation, .{}, observer) catch |err| {
         const diagnostic = connection.lastDiagnostic();
-        if (diagnostic.code) |code| {
-            std.debug.print("Falló la exportación ({s}, código Oracle={d}). No se publicaron partes completas.\n", .{ @errorName(err), code });
+        if (err == error.Cancelled) {
+            std.debug.print("Exportación cancelada; se retiró la salida parcial.\n", .{});
+        } else if (err == error.DestinationFailure and destination.lastError().len > 0) {
+            std.debug.print("Falló la escritura Parquet: {s}. No se publicaron partes completas.\n", .{destination.lastError()});
+        } else if (diagnostic.code) |code| {
+            std.debug.print("Falló la exportación ({s}, código Oracle={d}): {s}. No se publicaron partes completas.\n", .{ @errorName(err), code, diagnostic.message() });
         } else if (diagnostic.unsupported_oracle_type) |oracle_type| {
             std.debug.print("Tipo Oracle no soportado ({d}); no se publicaron partes completas.\n", .{oracle_type});
         } else {

@@ -38,6 +38,13 @@ La conexión Oracle será de solo lectura. Las credenciales y la configuración 
 - `src/web` y `web`: API local y archivos de la interfaz.
 - `src/config`, `src/logging`, `src/utils`: configuración, registro y utilidades.
 
+## Pruebas
+
+- `zig build test` ejecuta las pruebas unitarias (citado SQL, validación de la
+  configuración Oracle y orden de llamadas del runner). No necesita Oracle.
+- `bash scripts/oracle-read-probe.sh` compila, exporta 1.000 filas reales a un
+  directorio temporal y verifica el Parquet con PyArrow.
+
 ## Requisitos y decisiones pendientes
 
 Consultar `prd.md`, `prd copy.md` y `docs/WORKTREES.md`. Antes de fijar dependencias, validar compatibilidad entre la versión Zig seleccionada, ODPI-C/OCI y el escritor Parquet elegido.

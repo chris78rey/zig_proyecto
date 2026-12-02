@@ -22,6 +22,8 @@ pub const Column = struct {
     scale: ?i16 = null,
     /// Longitud máxima en bytes si el adaptador la conoce.
     byte_length: ?u64 = null,
+    /// Dígitos de fracción de segundo (0-9) en columnas timestamp, si se conocen.
+    fractional_seconds: ?u8 = null,
 };
 
 pub const Date = struct {

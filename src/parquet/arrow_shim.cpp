@@ -5,6 +5,9 @@
 #include <parquet/arrow/writer.h>
 #include <parquet/properties.h>
 
+#include <fcntl.h>
+#include <unistd.h>
+
 #include <filesystem>
 #include <algorithm>
 #include <cstring>
@@ -45,22 +48,44 @@ static int64_t days_from_civil(int y, unsigned m, unsigned d) {
   return era * 146097 + static_cast<int>(doe) - 719468;
 }
 
-static int64_t timestamp_ns(const pq_cell& c, bool zoned) {
+// Sin zona se conserva la hora de pared; con zona se normaliza a UTC.
+// MICRO cubre todo el rango Oracle (años 1 a 9999); NANO solo 1677 a 2262,
+// así que fuera de ese rango se falla en vez de escribir un valor desbordado.
+static int64_t timestamp_value(const pq_cell& c, arrow::TimeUnit::type unit) {
   int64_t seconds = days_from_civil(c.year, c.month, c.day) * 86400 + c.hour * 3600 + c.minute * 60 + c.second;
-  if (zoned) seconds -= static_cast<int64_t>(c.offset_minutes) * 60;
-  return seconds * 1000000000LL + c.nanosecond;
+  if (c.offset_minutes != INT32_MIN) seconds -= static_cast<int64_t>(c.offset_minutes) * 60;
+  if (unit == arrow::TimeUnit::MICRO) return seconds * 1000000LL + c.nanosecond / 1000;
+  int64_t value;
+  if (__builtin_mul_overflow(seconds, 1000000000LL, &value) ||
+      __builtin_add_overflow(value, static_cast<int64_t>(c.nanosecond), &value)) {
+    throw std::runtime_error("Fecha fuera del rango representable en nanosegundos (1677-2262)");
+  }
+  return value;
+}
+
+// Fuerza los datos (o la entrada de directorio) a disco antes de publicar.
+static void sync_path(const fs::path& path) {
+  const int fd = ::open(path.c_str(), O_RDONLY);
+  if (fd < 0) throw std::runtime_error("No se pudo abrir la salida para sincronizarla");
+  const int result = ::fsync(fd);
+  ::close(fd);
+  if (result != 0) throw std::runtime_error("No se pudo sincronizar la salida a disco");
 }
 
 extern "C" void* pq_writer_create(const char* dir, uint64_t dir_len,
                                     const pq_column* cols, uint64_t ncols,
                                     uint64_t row_group_rows, char* err, uint64_t cap) {
+  std::unique_ptr<Writer> w;
+  bool temporary_created = false;
   try {
-    auto w = std::make_unique<Writer>();
+    w = std::make_unique<Writer>();
     w->directory = std::string(dir, dir_len);
     fs::create_directories(w->directory);
     w->final_path = w->directory / "part-00001.parquet";
     w->temporary = w->directory / "part-00001.parquet.partial";
-    if (fs::exists(w->final_path) || fs::exists(w->temporary)) throw std::runtime_error("El archivo de salida ya existe");
+    if (fs::exists(w->final_path)) throw std::runtime_error("El archivo de salida ya existe");
+    // Un .partial solo puede ser el resto de una ejecución interrumpida.
+    fs::remove(w->temporary);
     std::vector<std::shared_ptr<arrow::Field>> fields;
     for (uint64_t i = 0; i < ncols; ++i) {
       auto name = std::string(cols[i].name, cols[i].name_len);
@@ -72,7 +97,12 @@ extern "C" void* pq_writer_create(const char* dir, uint64_t dir_len,
         case 3: case 4: type = arrow::utf8(); break;
         case 5: type = arrow::binary(); break;
         case 6: type = arrow::date32(); break;
-        case 7: case 8: type = arrow::timestamp(arrow::TimeUnit::NANO, "UTC"); break;
+        case 7: case 8: {
+          // precision = dígitos de fracción de segundo declarados en la fuente.
+          const auto unit = cols[i].precision > 6 ? arrow::TimeUnit::NANO : arrow::TimeUnit::MICRO;
+          type = cols[i].type == 8 ? arrow::timestamp(unit, "UTC") : arrow::timestamp(unit);
+          break;
+        }
         default: throw std::runtime_error("Tipo de columna no soportado");
       }
       fields.push_back(arrow::field(name, type, cols[i].nullable != 0));
@@ -80,6 +110,7 @@ extern "C" void* pq_writer_create(const char* dir, uint64_t dir_len,
     w->schema = arrow::schema(fields);
     auto output_result = arrow::io::FileOutputStream::Open(w->temporary.string());
     if (!output_result.ok()) throw std::runtime_error(output_result.status().ToString());
+    temporary_created = true;
     w->sink = *output_result;
     parquet::WriterProperties::Builder props;
     props.compression(parquet::Compression::SNAPPY);
@@ -95,6 +126,14 @@ extern "C" void* pq_writer_create(const char* dir, uint64_t dir_len,
     return w.release();
   } catch (const std::exception& e) { set_error(err, cap, e.what()); }
   catch (...) { set_error(err, cap, "Falló la inicialización del escritor Parquet"); }
+  if (temporary_created) {
+    try {
+      w->writer.reset();
+      w->sink.reset();
+      std::error_code ec;
+      fs::remove(w->temporary, ec);
+    } catch (...) {}
+  }
   return nullptr;
 }
 
@@ -114,7 +153,8 @@ extern "C" int pq_writer_write(void* ptr, const pq_cell* cells, uint64_t nrows, 
         case arrow::Type::BINARY: check(static_cast<arrow::BinaryBuilder*>(b.get())->Append(v.bytes, v.bytes_len)); break;
         case arrow::Type::DATE32: check(static_cast<arrow::Date32Builder*>(b.get())->Append(static_cast<int32_t>(days_from_civil(v.year, v.month, v.day)))); break;
         case arrow::Type::TIMESTAMP: {
-          auto value = timestamp_ns(v, v.offset_minutes != INT32_MIN);
+          const auto unit = static_cast<const arrow::TimestampType&>(*w.schema->field(static_cast<int>(c))->type()).unit();
+          auto value = timestamp_value(v, unit);
           check(static_cast<arrow::TimestampBuilder*>(b.get())->Append(value)); break;
         }
         default: throw std::runtime_error("Tipo Arrow interno no soportado");
@@ -142,10 +182,15 @@ extern "C" int pq_writer_finish(void* ptr, uint64_t* rows, uint64_t* bytes, char
     w.writer.reset();
     check(w.sink->Close());
     w.sink.reset();
+    sync_path(w.temporary);
     fs::rename(w.temporary, w.final_path);
+    // El rename es el punto de publicación: nada posterior puede fallar.
     w.closed = true;
+    try { sync_path(w.directory); } catch (...) {}
+    std::error_code ec;
+    const auto size = fs::file_size(w.final_path, ec);
     *rows = w.rows;
-    *bytes = fs::file_size(w.final_path);
+    *bytes = ec ? 0 : size;
     return 0;
   } catch (const std::exception& e) { set_error(err, cap, e.what()); }
   catch (...) { set_error(err, cap, "Falló el cierre del archivo Parquet"); }
@@ -154,11 +199,16 @@ extern "C" int pq_writer_finish(void* ptr, uint64_t* rows, uint64_t* bytes, char
 
 extern "C" void pq_writer_abort(void* ptr) {
   if (!ptr) return;
-  auto& w = *static_cast<Writer*>(ptr);
-  if (w.writer) { (void)w.writer->Close(); w.writer.reset(); }
-  if (w.sink) { (void)w.sink->Close(); w.sink.reset(); }
-  std::error_code ec;
-  fs::remove(w.temporary, ec);
+  try {
+    auto& w = *static_cast<Writer*>(ptr);
+    if (w.closed) return;
+    if (w.writer) { (void)w.writer->Close(); w.writer.reset(); }
+    if (w.sink) { (void)w.sink->Close(); w.sink.reset(); }
+    std::error_code ec;
+    fs::remove(w.temporary, ec);
+  } catch (...) {}
 }
 
-extern "C" void pq_writer_destroy(void* ptr) { delete static_cast<Writer*>(ptr); }
+extern "C" void pq_writer_destroy(void* ptr) {
+  try { delete static_cast<Writer*>(ptr); } catch (...) {}
+}

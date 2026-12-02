@@ -80,3 +80,46 @@ fn validDescriptorPart(value: []const u8) bool {
     }
     return true;
 }
+
+const valid_config = Config{ .username = "lector", .password = "secreto", .host = "oracle.example.local" };
+
+test "validate acepta una configuración mínima" {
+    try valid_config.validate();
+}
+
+test "validate rechaza credenciales, host y límites inválidos" {
+    var cfg = valid_config;
+    cfg.password = "";
+    try std.testing.expectError(error.InvalidArgument, cfg.validate());
+    cfg = valid_config;
+    cfg.host = "host)(PORT=1";
+    try std.testing.expectError(error.InvalidArgument, cfg.validate());
+    cfg = valid_config;
+    cfg.endpoint = .{ .sid = "ORCL)(X=1" };
+    try std.testing.expectError(error.InvalidArgument, cfg.validate());
+    cfg = valid_config;
+    cfg.fetch_array_size = 0;
+    try std.testing.expectError(error.InvalidArgument, cfg.validate());
+    cfg = valid_config;
+    cfg.fetch_array_size = 50_001;
+    try std.testing.expectError(error.InvalidArgument, cfg.validate());
+    cfg = valid_config;
+    cfg.max_rows = 0;
+    try std.testing.expectError(error.InvalidArgument, cfg.validate());
+    cfg = valid_config;
+    cfg.filter = .{ .column = "TIPO", .value = "" };
+    try std.testing.expectError(error.InvalidArgument, cfg.validate());
+}
+
+test "connectDescriptor arma el descriptor con SID o servicio" {
+    const allocator = std.testing.allocator;
+    var cfg = valid_config;
+    cfg.endpoint = .{ .sid = "ORCL" };
+    const by_sid = try cfg.connectDescriptor(allocator);
+    defer allocator.free(by_sid);
+    try std.testing.expectEqualStrings("(DESCRIPTION=(ADDRESS=(PROTOCOL=TCP)(HOST=oracle.example.local)(PORT=1521))(CONNECT_DATA=(SERVER=DEDICATED)(SID=ORCL)))", by_sid);
+    cfg.endpoint = .{ .service_name = "svc.example" };
+    const by_service = try cfg.connectDescriptor(allocator);
+    defer allocator.free(by_service);
+    try std.testing.expect(std.mem.indexOf(u8, by_service, "(SERVICE_NAME=svc.example)") != null);
+}
