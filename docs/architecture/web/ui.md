@@ -48,7 +48,15 @@ auditoría. Solo el administrador (`ITEMS_COMPARE_RUNNER_USER`) puede reabrir
 subgrupos, reactivar artículos marcados «No empatar» o cambiar un maestro ya
 elegido; el servidor verifica estas reglas al guardar. Las asignaciones de
 corridas anteriores se conservan en SQLite como historial, pero ya no se usan.
-La paginación muestra botones numerados para saltar directamente a una página.
+En la lista, los grupos se muestran solo para consulta. Para trabajar en uno se
+pulsa «Trabajar en este grupo»: la página oculta los demás grupos, los filtros y
+la paginación, y deja una barra fija para volver a la lista. Mientras alguien
+está dentro de un grupo, la página envía un latido cada 30 segundos; los demás
+ven «En revisión por …» en ese grupo y, si intentan entrar, se les pide
+confirmación. Quien ya está dentro ve un aviso si otra persona entra después.
+La presencia vive solo en memoria del servidor y caduca a los 90 segundos sin
+latido; es un aviso, no un bloqueo. Cada usuario solo figura en un grupo a la
+vez. La paginación muestra botones numerados para saltar directamente a una página.
 Los precios de venta se destacan en cada artículo; los valores cero aparecen en
 rojo.
 

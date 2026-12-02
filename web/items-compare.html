@@ -83,7 +83,7 @@
             </div>
           </section>
           <div class="groups-heading">
-            <div><p class="eyebrow">REVISIÓN POR GRUPOS</p><h3>Artículos conectados por similitud alta</h3><p>Dentro de cada grupo puedes crear tantos subgrupos como necesites. Al confirmar uno, elige como maestro la tarjeta que conservará su clave; sin esa selección no se habilita el guardado. Los demás artículos aparecerán asociados al maestro en el reporte. Si uno no se va a empatar, pulsa “No empatar”. Las decisiones quedan auditadas y se pueden reabrir.</p></div>
+            <div><p class="eyebrow">REVISIÓN POR GRUPOS</p><h3>Artículos conectados por similitud alta</h3><p>Dentro de cada grupo puedes crear tantos subgrupos como necesites. Al confirmar uno, elige como maestro la tarjeta que conservará su clave; sin esa selección no se habilita el guardado. Los demás artículos aparecerán asociados al maestro en el reporte. Si uno no se va a empatar, pulsa “No empatar”. Pulsa «Trabajar en este grupo» para revisarlo a solas; verás un aviso si otra persona ya está en él. Cada decisión queda auditada con su autor y solo el administrador puede reabrirla.</p></div>
           </div>
           <p id="group-summary" class="resolution-progress" role="status"></p>
           <form id="group-filters" class="group-filters">
@@ -136,6 +136,78 @@
       const groupsList = document.querySelector("#groups-list");
       const groupFeedback = document.querySelector("#group-feedback");
       const groupsPagination = document.querySelector("#groups-pagination");
+      // Modo foco: un solo grupo en pantalla mientras se trabaja en él.
+      let focusedGroupId = null;
+      let focusReturnPage = 1;
+      let presenceTimer = null;
+      const focusBar = document.createElement("div");
+      focusBar.className = "group-focus-bar";
+      focusBar.hidden = true;
+      const focusBack = document.createElement("button");
+      focusBack.type = "button";
+      focusBack.textContent = "← Volver a la lista de grupos";
+      const focusPresence = text("p", "group-presence-warning", "");
+      focusPresence.hidden = true;
+      focusBar.append(focusBack, text("span", "group-focus-hint", "Estás trabajando en un solo grupo; los demás quedan ocultos hasta que vuelvas a la lista."), focusPresence);
+      groupsList.before(focusBar);
+      const formatSince = value => new Date(value).toLocaleTimeString("es-EC", { hour: "2-digit", minute: "2-digit" });
+      const presenceText = (others, prefix) => `${prefix} ${others.map(other => `${other.username} (desde las ${formatSince(other.since)})`).join(", ")}.`;
+      const showPresence = others => {
+        focusPresence.hidden = !others.length;
+        if (others.length) focusPresence.textContent = presenceText(others, "⚠ También está trabajando en este grupo:");
+      };
+      const sendPresence = async (groupId, action) => {
+        const response = await fetch(`/api/v1/items/compare/${currentJobId}/groups/${groupId}/presence`, {
+          method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ action }),
+        });
+        const body = await response.json();
+        if (!response.ok) throw new Error(body.error || "No se pudo registrar tu presencia en el grupo.");
+        return body.others || [];
+      };
+      const setFocusLayout = focused => {
+        focusBar.hidden = !focused;
+        for (const element of [groupFilters, groupSummary, groupsPagination, document.querySelector(".groups-heading"), assignmentTools]) {
+          if (!element) continue;
+          if (focused) { element.dataset.focusHidden = String(element.hidden); element.hidden = true; }
+          else if (element.dataset.focusHidden !== undefined) { element.hidden = element.dataset.focusHidden === "true"; delete element.dataset.focusHidden; }
+        }
+      };
+      async function enterGroup(group) {
+        let others;
+        try { others = await sendPresence(group.id, "enter"); }
+        catch (error) { groupFeedback.textContent = error.message; groupFeedback.hidden = false; return; }
+        if (others.length && !confirm(`${presenceText(others, "Este grupo ya lo está revisando:")}\n\nSi entran dos personas a la vez, una puede perder su trabajo al guardar. ¿Quieres entrar igual?`)) {
+          sendPresence(group.id, "leave").catch(() => {});
+          return;
+        }
+        focusReturnPage = currentGroupPage;
+        focusedGroupId = group.id;
+        setFocusLayout(true);
+        showPresence(others);
+        clearInterval(presenceTimer);
+        presenceTimer = setInterval(async () => {
+          if (!focusedGroupId) return;
+          try { showPresence(await sendPresence(focusedGroupId, "heartbeat")); } catch { /* el siguiente latido lo reintenta */ }
+        }, 30000);
+        groupFeedback.hidden = true;
+        await loadGroups(1);
+        window.scrollTo({ top: focusBar.getBoundingClientRect().top + window.scrollY - 12 });
+      }
+      async function leaveGroup() {
+        const groupId = focusedGroupId;
+        if (!groupId) return;
+        focusedGroupId = null;
+        clearInterval(presenceTimer);
+        presenceTimer = null;
+        setFocusLayout(false);
+        focusPresence.hidden = true;
+        sendPresence(groupId, "leave").catch(() => {});
+        await loadGroups(focusReturnPage);
+      }
+      focusBack.addEventListener("click", leaveGroup);
+      window.addEventListener("pagehide", () => {
+        if (focusedGroupId && currentJobId) navigator.sendBeacon(`/api/v1/items/compare/${currentJobId}/groups/${focusedGroupId}/presence`, new Blob([JSON.stringify({ action: "leave" })], { type: "application/json" }));
+      });
       const groupsPrevious = document.querySelector("#groups-previous");
       const groupsNext = document.querySelector("#groups-next");
       const groupsPageNumbers = document.querySelector("#groups-page-numbers");
@@ -391,6 +463,17 @@
         heading.append(text("strong", "", `Grupo · ${group.members.length} artículos`));
         heading.append(text("span", "", `ID ${group.id.slice(0, 10)} · puntaje máximo ${group.max_score}% · ${group.links.length} relaciones`));
         card.append(heading);
+        if (!focusedGroupId) {
+          // En la lista, el grupo solo se puede consultar; para trabajar se entra en él.
+          card.classList.add("group-card-preview");
+          if (group.in_use_by?.length) card.append(text("p", "group-presence-warning", presenceText(group.in_use_by, "⚠ En revisión por")));
+          const enter = document.createElement("button");
+          enter.type = "button";
+          enter.className = "group-enter";
+          enter.textContent = group.in_use_by?.length ? "Entrar igual a este grupo" : "Trabajar en este grupo";
+          enter.addEventListener("click", () => enterGroup(group));
+          heading.append(enter);
+        }
         const workspace = document.createElement("div"); workspace.className = "group-workspace";
         const available = document.createElement("section"); available.className = "group-available";
         available.append(text("h4", "", `Aún por revisar · ${(group.pending_keys || []).length}`));
@@ -650,11 +733,12 @@
         try {
           const decision = groupFilters.elements.decision.value;
           const search = groupFilters.elements.q.value.trim();
-          const response = await fetch(`/api/v1/items/compare/${currentJobId}/groups?page=${page}&decision=${encodeURIComponent(decision)}&q=${encodeURIComponent(search)}`);
+          const focus = focusedGroupId ? `&group=${focusedGroupId}` : "";
+          const response = await fetch(`/api/v1/items/compare/${currentJobId}/groups?page=${focusedGroupId ? 1 : page}&decision=${encodeURIComponent(decision)}&q=${encodeURIComponent(search)}${focus}`);
           const body = await response.json();
           if (generation !== groupsGeneration) return;
           // La página pudo desaparecer al cerrar su último grupo.
-          if (response.status === 400 && page > 1) return loadGroups(page - 1);
+          if (response.status === 400 && page > 1 && !focusedGroupId) return loadGroups(page - 1);
           if (!response.ok) throw new Error(body.error || "No se pudieron cargar los grupos.");
           currentGroupPage = body.page;
           totalGroupPages = body.page_count;
@@ -669,7 +753,7 @@
           groupsPageLabel.textContent = `Página ${body.page} de ${body.page_count}`;
           groupsPrevious.disabled = body.page <= 1;
           groupsNext.disabled = body.page >= body.page_count;
-          groupsPagination.hidden = body.page_count <= 1;
+          groupsPagination.hidden = Boolean(focusedGroupId) || body.page_count <= 1;
           groupsPageNumbers.replaceChildren();
           for (let numberPage = 1; numberPage <= body.page_count; numberPage++) {
             const button = document.createElement("button");
@@ -691,6 +775,7 @@
       function showResults(job) {
         resultsList.replaceChildren();
         if (currentJobId !== job.id) groupSelections.clear();
+        if (focusedGroupId) { sendPresence(focusedGroupId, "leave").catch(() => {}); focusedGroupId = null; clearInterval(presenceTimer); setFocusLayout(false); }
         currentJobId = job.id;
         mergePlanTemplate.href = `/api/v1/items/compare/${job.id}/merge-plan`;
         currentPage = job.page || 1;
