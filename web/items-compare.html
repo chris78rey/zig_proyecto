@@ -76,24 +76,20 @@
         </div>
         <section id="group-review-view" class="group-review-view">
           <section id="assignment-tools" class="assignment-tools" hidden>
-            <div><strong>Asignar grupos con Excel</strong><p>La plantilla tiene una fila por grupo y un menú para elegir usuario Oracle. Los artículos y sus claves aparecen en una hoja separada de consulta.</p></div>
+            <div><strong>Herramientas del administrador</strong><p>Cualquier usuario Oracle puede revisar y empatar; cada decisión queda registrada con su autor. Solo el administrador puede reabrir decisiones guardadas.</p></div>
             <div class="assignment-downloads">
-              <a id="assignment-template" class="download-link" download>Descargar plantilla de asignación</a>
               <a id="merge-plan-template" class="download-link" download>Descargar reporte de empates</a>
+              <button id="transactions-refresh" type="button" class="download-link transactions-refresh" title="Cuenta en SIS.TRANSACCIONES los movimientos de cada artículo de la corrida y guarda los valores de este momento. No modifica Oracle.">Consultar transacciones</button>
             </div>
-            <form id="assignment-import-form" class="assignment-import-form">
-              <label for="assignment-file">Cargar plantilla completada</label>
-              <div class="assignment-controls"><input id="assignment-file" type="file" accept=".xlsx,application/vnd.openxmlformats-officedocument.spreadsheetml.sheet" required><button type="submit">Guardar asignaciones</button></div>
-            </form>
-            <p id="assignment-import-message" class="assignment-import-message" role="status" hidden></p>
           </section>
           <div class="groups-heading">
             <div><p class="eyebrow">REVISIÓN POR GRUPOS</p><h3>Artículos conectados por similitud alta</h3><p>Dentro de cada grupo puedes crear tantos subgrupos como necesites. Al confirmar uno, elige como maestro la tarjeta que conservará su clave; sin esa selección no se habilita el guardado. Los demás artículos aparecerán asociados al maestro en el reporte. Si uno no se va a empatar, pulsa “No empatar”. Las decisiones quedan auditadas y se pueden reabrir.</p></div>
           </div>
           <p id="group-summary" class="resolution-progress" role="status"></p>
           <form id="group-filters" class="group-filters">
+            <label class="group-search">Buscar<input name="q" type="search" maxlength="100" placeholder="Descripción, código o sección (ej.: guante 7)" autocomplete="off"></label>
             <label>Estado del grupo<select name="decision"><option value="pending" selected>Pendientes</option><option value="all">Todos</option><option value="unify">Mismo artículo</option><option value="skip">No empatar</option></select></label>
-            <button type="submit">Aplicar filtro</button>
+            <button type="submit">Buscar</button>
           </form>
           <p id="group-feedback" class="review-feedback" role="status" hidden></p>
           <div id="groups-list" class="groups-list" aria-live="polite"></div>
@@ -132,10 +128,6 @@
       const filterForm = document.querySelector("#key-filters");
       const reviewFeedback = document.querySelector("#review-feedback");
       const assignmentTools = document.querySelector("#assignment-tools");
-      const assignmentImportForm = document.querySelector("#assignment-import-form");
-      const assignmentFile = document.querySelector("#assignment-file");
-      const assignmentImportMessage = document.querySelector("#assignment-import-message");
-      const assignmentTemplate = document.querySelector("#assignment-template");
       const mergePlanTemplate = document.querySelector("#merge-plan-template");
       const pairView = document.querySelector("#pair-review-view");
       const groupView = document.querySelector("#group-review-view");
@@ -233,7 +225,7 @@
       syncAutoSameThresholdMinimum();
       typeSelect.addEventListener("change", () => { compareButton.disabled = comparisonRunning || !typeSelect.value; resultsSection.hidden = true; errorMessage.hidden = true; });
 
-      function buildItemCard(label, item) {
+      function buildItemCard(label, item, transactions) {
         const card = document.createElement("article");
         card.className = "item-card";
         card.append(text("span", "item-label", label));
@@ -255,6 +247,16 @@
         price.append(text("span", "", "Precio de venta"));
         price.append(text("strong", "", hasPrice ? new Intl.NumberFormat("es-EC", { minimumFractionDigits: 2, maximumFractionDigits: 4 }).format(Number(rawPrice)) : "No disponible"));
         card.append(price);
+        // Foto de SIS.TRANSACCIONES tomada al consultar; no se actualiza sola.
+        if (transactions) {
+          const movement = document.createElement("p");
+          movement.className = `item-transactions${transactions.count ? "" : " item-transactions-none"}`;
+          movement.append(text("span", "", "Transacciones"));
+          movement.append(text("strong", "", transactions.count
+            ? `${number(transactions.count)}${transactions.last ? ` · última ${transactions.last.split("-").reverse().join("/")}` : ""}`
+            : "Sin transacciones"));
+          card.append(movement);
+        }
         return card;
       }
 
@@ -383,17 +385,12 @@
         const card = document.createElement("article");
         card.className = "match-card group-card";
         const canReview = Boolean(group.can_review);
+        const canReopen = Boolean(group.can_reopen);
         const heading = document.createElement("div");
         heading.className = "match-heading";
         heading.append(text("strong", "", `Grupo · ${group.members.length} artículos`));
         heading.append(text("span", "", `ID ${group.id.slice(0, 10)} · puntaje máximo ${group.max_score}% · ${group.links.length} relaciones`));
         card.append(heading);
-        card.append(text("p", "group-assignment", group.assigned_to
-          ? `Grupo completo asignado a ${group.assigned_to}${group.assigned_by ? ` · por ${group.assigned_by} · ${group.assigned_at || ""}` : ""}`
-          : "Las relaciones del grupo tienen asignación incompleta o repartida."));
-        if (!canReview) card.append(text("p", "group-readonly-note", group.assigned_to
-          ? `Solo ${group.assigned_to} puede mover y guardar decisiones en este grupo.`
-          : "Asigna todas las relaciones del grupo antes de revisarlo."));
         const workspace = document.createElement("div"); workspace.className = "group-workspace";
         const available = document.createElement("section"); available.className = "group-available";
         available.append(text("h4", "", `Aún por revisar · ${(group.pending_keys || []).length}`));
@@ -429,7 +426,7 @@
             if (!stillPending || selected.has(key)) continue;
             const entry = document.createElement("div"); entry.className = "group-available-item"; entry.draggable = canReview;
             entry.addEventListener("dragstart", event => { event.dataTransfer.setData("text/plain", key); event.dataTransfer.effectAllowed = "move"; });
-            entry.append(buildItemCard("ARTÍCULO DISPONIBLE", member.item));
+            entry.append(buildItemCard("ARTÍCULO DISPONIBLE", member.item, member.transactions));
             const add = document.createElement("button"); add.type = "button"; add.className = "group-add-item"; add.textContent = "Añadir →"; add.disabled = !canReview; add.addEventListener("click", () => addMember(member));
             entry.append(add);
             const skip = document.createElement("button"); skip.type = "button"; skip.className = "group-skip-item"; skip.textContent = "No empatar";
@@ -456,7 +453,7 @@
             entry.tabIndex = canReview ? 0 : -1; entry.setAttribute("role", "radio"); entry.setAttribute("aria-checked", String(isMaster));
             entry.classList.toggle("group-master-selected", isMaster);
             const badge = text("span", "group-master-chip", isMaster ? "MAESTRO · conservar esta clave" : "Seleccionar como maestro");
-            entry.append(badge, buildItemCard("SELECCIONADO", member.item));
+            entry.append(badge, buildItemCard("SELECCIONADO", member.item, member.transactions));
             entry.addEventListener("click", event => {
               if (!canReview || event.target.closest("button")) return;
               selectedMasterKey = key; renderSelected();
@@ -538,25 +535,27 @@
           const savedBody = document.createElement("div"); savedBody.className = "group-saved-body";
           const savedItems = document.createElement("div"); savedItems.className = "group-saved-items";
           const selectedToReopen = new Map();
+          // Elegir maestro cuando falta lo puede hacer cualquiera; cambiarlo, solo el administrador.
+          const canChangeMaster = canReview && (!subgroup.canonical_pk || canReopen);
           for (const pk of pks) {
             const member = group.members.find(candidate => pkFields.every(field => String(candidate.pk[field] ?? "") === String(pk[field] ?? "")));
             if (member) {
               const itemRow = document.createElement("div"); itemRow.className = "group-reopen-item";
               const check = document.createElement("input"); check.type = "checkbox"; check.className = "group-reopen-check";
-              check.disabled = !canReview;
+              check.hidden = !canReopen;
               check.setAttribute("aria-label", `Devolver ${member.item.DESCRIPCION || "artículo"} a pendientes`);
               const key = memberKey(member);
               check.addEventListener("change", () => { if (check.checked) selectedToReopen.set(key, member.pk); else selectedToReopen.delete(key); reopenSelected.disabled = selectedToReopen.size === 0; });
-              const masterCard = buildItemCard("CONFIRMADO", member.item);
+              const masterCard = buildItemCard("CONFIRMADO", member.item, member.transactions);
               const isMaster = Boolean(subgroup.canonical_pk && pkFields.every(field => String(member.pk[field] ?? "") === String(subgroup.canonical_pk[field] ?? "")));
               masterCard.classList.add("group-master-candidate");
               masterCard.setAttribute("role", "radio");
               masterCard.setAttribute("aria-checked", String(isMaster));
-              masterCard.tabIndex = canReview ? 0 : -1;
+              masterCard.tabIndex = canChangeMaster ? 0 : -1;
               masterCard.setAttribute("aria-label", `${isMaster ? "Maestro actual" : "Seleccionar como maestro"}: ${member.item.DESCRIPCION || "artículo"} · ${pkFields.map(field => `${field}=${member.pk[field] ?? ""}`).join(" / ")}`);
               masterCard.addEventListener("click", () => setGroupMaster(member));
               masterCard.addEventListener("keydown", event => {
-                if (canReview && (event.key === "Enter" || event.key === " ")) { event.preventDefault(); setGroupMaster(member); }
+                if (canChangeMaster && (event.key === "Enter" || event.key === " ")) { event.preventDefault(); setGroupMaster(member); }
               });
               itemRow.append(check, masterCard); savedItems.append(itemRow);
             }
@@ -568,7 +567,7 @@
           savedBody.append(masterStatus);
           let masterSaving = false;
           const setGroupMaster = async master => {
-            if (!canReview || masterSaving || (savedMaster && memberKey(savedMaster) === memberKey(master))) return;
+            if (!canChangeMaster || masterSaving || (savedMaster && memberKey(savedMaster) === memberKey(master))) return;
             masterSaving = true;
             masterStatus.textContent = "Guardando maestro…";
             try {
@@ -600,7 +599,7 @@
             } catch(error) { groupFeedback.textContent = error.message; groupFeedback.hidden = false; reopenSelected.disabled = selectedToReopen.size === 0; }
           });
           const reopenAll = document.createElement("button"); reopenAll.type = "button"; reopenAll.className = "group-reopen"; reopenAll.textContent = "Reabrir todo el subgrupo";
-          reopenAll.disabled = !canReview;
+          reopenAll.disabled = !canReopen;
           reopenAll.addEventListener("click", async () => {
             reopenAll.disabled = true;
             try {
@@ -609,15 +608,15 @@
               groupFilters.elements.decision.value = "pending"; groupFeedback.textContent = `${body.reopened_member_count} artículos devueltos a Pendientes; acción auditada.`; groupFeedback.hidden = false; await loadGroups(1);
             } catch(error) { groupFeedback.textContent = error.message; groupFeedback.hidden = false; reopenAll.disabled = false; }
           });
-          actions.append(reopenSelected, reopenAll); savedBody.append(actions); saved.append(savedBody); savedSelections.append(saved);
+          actions.append(reopenSelected, reopenAll); actions.hidden = !canReopen; savedBody.append(actions); saved.append(savedBody); savedSelections.append(saved);
         });
         for (const skipped of group.skipped_members || []) {
           const entry = document.createElement("section"); entry.className = "group-saved-subgroup group-skipped-item";
           const member = group.members.find(candidate => pkFields.every(field => String(candidate.pk[field] ?? "") === String(skipped.pk[field] ?? "")));
           entry.append(text("strong", "", `No empatar · ${skipped.saved_by} · ${skipped.saved_at}`));
-          if (member) { const item = document.createElement("div"); item.className = "group-saved-items"; item.append(buildItemCard("OMITIDO EN ESTE GRUPO", member.item)); entry.append(item); }
+          if (member) { const item = document.createElement("div"); item.className = "group-saved-items"; item.append(buildItemCard("OMITIDO EN ESTE GRUPO", member.item, member.transactions)); entry.append(item); }
           const restore = document.createElement("button"); restore.type = "button"; restore.className = "group-reopen"; restore.textContent = "Reactivar";
-          restore.disabled = !canReview;
+          restore.hidden = !canReopen;
           restore.addEventListener("click", async () => {
             restore.disabled = true;
             try { const response = await fetch(`/api/v1/items/compare/${currentJobId}/groups/decisions`, { method:"POST", headers:{"Content-Type":"application/json"}, body:JSON.stringify({group_id:group.id,decision:"pending",member_pks:[skipped.pk]}) }); const body = await response.json(); if (!response.ok) throw new Error(body.error || "No se pudo reactivar el artículo."); await loadGroups(currentGroupPage); }
@@ -650,7 +649,8 @@
         groupsNext.disabled = true;
         try {
           const decision = groupFilters.elements.decision.value;
-          const response = await fetch(`/api/v1/items/compare/${currentJobId}/groups?page=${page}&decision=${encodeURIComponent(decision)}`);
+          const search = groupFilters.elements.q.value.trim();
+          const response = await fetch(`/api/v1/items/compare/${currentJobId}/groups?page=${page}&decision=${encodeURIComponent(decision)}&q=${encodeURIComponent(search)}`);
           const body = await response.json();
           if (generation !== groupsGeneration) return;
           // La página pudo desaparecer al cerrar su último grupo.
@@ -658,7 +658,10 @@
           if (!response.ok) throw new Error(body.error || "No se pudieron cargar los grupos.");
           currentGroupPage = body.page;
           totalGroupPages = body.page_count;
-          groupSummary.textContent = `${number(body.group_total)} grupos visibles · ${number(body.subgroup_total)} subgrupos confirmados como mismo artículo · ${number(body.group_skip)} con artículos marcados “No empatar” · ${number(body.group_pending)} con artículos por revisar${body.hidden_assignment_groups ? ` · ${number(body.hidden_assignment_groups)} ocultos porque sus relaciones no están asignadas a un mismo experto` : ""}`;
+          groupSummary.textContent = `${number(body.group_total)} grupos visibles · ${number(body.subgroup_total)} subgrupos confirmados como mismo artículo · ${number(body.group_skip)} con artículos marcados “No empatar” · ${number(body.group_pending)} con artículos por revisar${body.search ? ` · búsqueda «${body.search}»: ${number(body.group_total)} de ${number(body.group_count_all)} grupos` : ""}`;
+          groupSummary.textContent += body.transactions_checked_at
+            ? ` · transacciones consultadas el ${body.transactions_checked_at.slice(0, 10).split("-").reverse().join("/")} por ${body.transactions_checked_by}`
+            : " · transacciones sin consultar";
           resultsCount.textContent = `${number(body.group_total)} grupos`;
           groupsList.replaceChildren();
           if (!body.groups.length) groupsList.append(text("p", "empty-results", "No hay grupos para este filtro. Prueba con otro estado o revisa el umbral de similitud de la corrida."));
@@ -689,7 +692,6 @@
         resultsList.replaceChildren();
         if (currentJobId !== job.id) groupSelections.clear();
         currentJobId = job.id;
-        assignmentTemplate.href = `/api/v1/items/compare/${job.id}/assignments/template`;
         mergePlanTemplate.href = `/api/v1/items/compare/${job.id}/merge-plan`;
         currentPage = job.page || 1;
         totalPages = job.page_count || 1;
@@ -744,33 +746,29 @@
       previousPage.addEventListener("click", () => { if (currentPage > 1) loadPage(currentPage - 1); });
       nextPage.addEventListener("click", () => { if (currentPage < totalPages) loadPage(currentPage + 1); });
       groupFilters.addEventListener("submit", event => { event.preventDefault(); loadGroups(1); });
+      const transactionsRefresh = document.querySelector("#transactions-refresh");
+      transactionsRefresh.addEventListener("click", async () => {
+        if (!currentJobId) return;
+        transactionsRefresh.disabled = true;
+        const label = transactionsRefresh.textContent;
+        transactionsRefresh.textContent = "Consultando transacciones… puede tardar un minuto";
+        try {
+          const response = await fetch(`/api/v1/items/compare/${currentJobId}/transactions`, { method: "POST" });
+          const body = await response.json();
+          if (!response.ok) throw new Error(body.error || "No se pudieron consultar las transacciones.");
+          groupFeedback.textContent = `Transacciones consultadas: ${number(body.items_with_transactions)} de ${number(body.items_total)} artículos de la corrida tienen movimientos. Los valores quedan fijos hasta la próxima consulta.`;
+          groupFeedback.hidden = false;
+          await loadGroups(currentGroupPage);
+        } catch (error) {
+          groupFeedback.textContent = error.message;
+          groupFeedback.hidden = false;
+        } finally {
+          transactionsRefresh.textContent = label;
+          transactionsRefresh.disabled = false;
+        }
+      });
       groupsPrevious.addEventListener("click", () => { if (currentGroupPage > 1) loadGroups(currentGroupPage - 1); });
       groupsNext.addEventListener("click", () => { if (currentGroupPage < totalGroupPages) loadGroups(currentGroupPage + 1); });
-      assignmentImportForm.addEventListener("submit", async event => {
-        event.preventDefault();
-        if (!currentJobId || !assignmentFile.files.length) return;
-        const button = assignmentImportForm.querySelector("button[type=submit]");
-        button.disabled = true;
-        assignmentImportMessage.hidden = true;
-        try {
-          const response = await fetch(`/api/v1/items/compare/${currentJobId}/assignments/import`, {
-            method: "POST",
-            headers: { "Content-Type": "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet" },
-            body: assignmentFile.files[0],
-          });
-          const body = await response.json();
-          if (!response.ok) throw new Error(body.error || "No se pudo importar la asignación.");
-          assignmentImportMessage.textContent = body.assigned_pairs_count != null
-            ? `${body.assigned_count} grupos asignados (${body.assigned_pairs_count} relaciones); ${body.unchanged_count} grupos vacíos sin cambios.`
-            : `${body.assigned_count} filas asignadas; ${body.unchanged_count} filas vacías sin cambios.`;
-          assignmentImportMessage.hidden = false;
-          assignmentImportForm.reset();
-          await loadPage(1);
-        } catch (error) {
-          assignmentImportMessage.textContent = error.message;
-          assignmentImportMessage.hidden = false;
-        } finally { button.disabled = false; }
-      });
       filterForm.addEventListener("submit", event => { event.preventDefault(); loadPage(1); });
       document.querySelector("#clear-filters").addEventListener("click", () => { filterForm.reset(); loadPage(1); });
       document.querySelector("#refresh-runs").addEventListener("click", loadSavedRuns);
@@ -915,7 +913,6 @@
           if (run.state !== "completed") throw new Error(`La corrida aún no está lista (${run.state}).`);
           currentJobId = run.id;
           currentAutoSameThreshold = Number(run.auto_same_threshold ?? 94);
-          assignmentTemplate.href = `/api/v1/items/compare/${run.id}/assignments/template`;
           mergePlanTemplate.href = `/api/v1/items/compare/${run.id}/merge-plan`;
           document.querySelector("#runner-panel").hidden = true;
           document.querySelector("#review-banner-text").textContent = `REVISIÓN · TIPO ${run.tipo} · creada por ${run.created_by} · sugerir mismo desde ${run.auto_same_threshold ?? 94}% · ${new Date(run.created_at).toLocaleString("es-EC")}`;

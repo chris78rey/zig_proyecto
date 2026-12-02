@@ -20,12 +20,14 @@ comparar descripciones de `SIS.ITEMS`, y solo responde estas rutas:
 - `GET /api/v1/items/types`.
 - `POST /api/v1/items/compare`, `GET /api/v1/items/compare/runs`,
   `GET /api/v1/items/compare/{id}`, `DELETE /api/v1/items/compare/runs/{id}`.
-- `GET /api/v1/items/compare/{id}/groups`,
+- `GET /api/v1/items/compare/{id}/groups` (admite `q` para buscar por
+  descripción, código o sección),
   `POST /api/v1/items/compare/{id}/groups/decisions`,
   `POST /api/v1/items/compare/{id}/decisions`.
-- `GET /api/v1/items/compare/{id}/assignments/template`,
-  `POST /api/v1/items/compare/{id}/assignments/import`,
-  `GET /api/v1/items/compare/{id}/merge-plan`.
+- `GET /api/v1/items/compare/{id}/merge-plan` (solo el administrador).
+- `POST /api/v1/items/compare/{id}/transactions` (solo la cuenta responsable):
+  cuenta en `SIS.TRANSACCIONES` los movimientos de cada artículo de la corrida
+  y guarda esa foto en SQLite.
 
 Sus errores usan la forma `{"error":"mensaje"}`. El catálogo de esquemas, las
 exportaciones y el resto de este documento no existen en ese servidor

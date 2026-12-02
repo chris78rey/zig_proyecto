@@ -12,9 +12,10 @@ Consulta [`docs/architecture/integration.md`](docs/architecture/integration.md)
 para el estado y los límites actuales.
 
 La aplicación web local está enfocada en comparar descripciones
-de `SIS.ITEMS` por tipo y revisar candidatos en grupos. La persona asignada puede
-confirmar subgrupos de artículos iguales o marcar artículos como «No empatar».
-Las decisiones y asignaciones quedan auditadas en
+de `SIS.ITEMS` por tipo y revisar candidatos en grupos. Cualquier usuario Oracle
+puede buscar los artículos que conoce, confirmar subgrupos de artículos iguales
+o marcar artículos como «No empatar»; solo el administrador reabre decisiones.
+Las decisiones quedan auditadas con su autor en
 `output/items-review/review.sqlite3`; Oracle no se modifica. La aplicación
 solicita iniciar sesión con una cuenta Oracle, valida sus datos contra Oracle y
 mantiene la contraseña solo en memoria durante la sesión. Las pantallas y rutas
