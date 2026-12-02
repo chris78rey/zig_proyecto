@@ -28,8 +28,8 @@ comparar descripciones de `SIS.ITEMS`, y solo responde estas rutas:
   `GET /api/v1/items/compare/{id}/merge-plan`.
 
 Sus errores usan la forma `{"error":"mensaje"}`. El catálogo de esquemas, las
-exportaciones y el resto de este documento están deshabilitados en ese
-servidor (responden `404`) y describen la API objetivo.
+exportaciones y el resto de este documento no existen en ese servidor
+(responden `404`) y describen la API objetivo.
 
 ## Esquemas y tablas
 

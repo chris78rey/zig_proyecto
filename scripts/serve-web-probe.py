@@ -15,7 +15,6 @@ import shutil
 import ssl
 import subprocess
 import sys
-import tempfile
 import threading
 import time
 import uuid
@@ -26,7 +25,6 @@ import oracledb
 ROOT = Path(__file__).resolve().parents[1]
 WEB = ROOT / "web"
 PROBE = ROOT / "scripts" / "oracle-read-probe.sh"
-SIS_ITEMS_EXCEL = ROOT / "outputs" / "SIS_ITEMS_TIPO_I.xlsx"
 ITEM_EXPORT_ROOT = ROOT / "output" / "items-exports"
 ITEM_REVIEW_DB = ROOT / "output" / "items-review" / "review.sqlite3"
 ITEM_PRIMARY_KEY_FIELDS = ("TIPO", "SBS_SCC_CODIGO", "SBS_CODIGO", "CODIGO")
@@ -41,13 +39,6 @@ LOGIN_WINDOW_SECONDS = 15 * 60
 LOGIN_MAX_FAILURES_PER_USER = 5
 LOGIN_MAX_FAILURES_PER_IP = 20
 MAX_OUTPUT = 8192
-DOWNLOAD_TTL = 15 * 60
-EXCEL_NUMERIC_COLUMNS = {
-    "STOCK1", "STOCK2", "STOCK_COMPROMETIDO", "STOCK_MINIMO", "COSTO_PROMEDIO",
-    "PRECIO_REPOSICION", "PRECIO_DE_VENTA", "IVA", "PORCENTAJE_ADMINISTRACION",
-    "PRC_MAX_DESCUENTO", "DIAS_STOCK", "FACTOR_DIVISION", "PRC_RECARGO_COMPRA",
-    "STOCK_MAXIMO", "DIAS_STOCK_MAXIMO", "CONSUMO_PROMEDIO", "PRESENTACION",
-}
 IDENTIFIER = re.compile(r"^[A-Za-z][A-Za-z0-9_$#]{0,29}$")
 EXPORT_RE = re.compile(
     r"Exportación real correcta: ([A-Z0-9_$#]+)\.([A-Z0-9_$#]+), filas=(\d+), "
@@ -136,14 +127,7 @@ def record_login_failure(client_ip, username):
 
 
 oracledb.init_oracle_client(lib_dir=os.environ.get("ORACLE_CLIENT_LIB_DIR", "/usr/lib/oracle/19.10/client64/lib"))
-downloads = {}
-downloads_lock = threading.Lock()
-full_jobs = {}
-full_jobs_lock = threading.Lock()
-full_export_running = False
-items_jobs = {}
 items_jobs_lock = threading.Lock()
-items_export_running = False
 items_compare_jobs = {}
 items_compare_running = False
 items_review_lock = threading.Lock()
@@ -258,97 +242,6 @@ def oracle_connection():
     return oracledb.connect(user=user, password=password, dsn=dsn)
 
 
-def valid_identifier(value):
-    return bool(IDENTIFIER.fullmatch(value))
-
-
-def estimate_table(schema, table):
-    with oracle_connection() as connection:
-        with connection.cursor() as cursor:
-            cursor.execute(
-                "SELECT num_rows, avg_row_len, last_analyzed FROM all_tables "
-                "WHERE owner = :owner AND table_name = :table_name",
-                owner=schema, table_name=table,
-            )
-            row = cursor.fetchone()
-    if row is None or row[0] is None or row[1] is None:
-        raise ValueError("No hay estadísticas de tamaño para esa tabla.")
-    estimated_rows, avg_row_len, last_analyzed = row
-    estimated_bytes = int(estimated_rows * avg_row_len)
-    return {
-        "estimated_rows": int(estimated_rows),
-        "average_row_bytes": int(avg_row_len),
-        "estimated_raw_bytes": estimated_bytes,
-        "last_analyzed": last_analyzed.isoformat() if last_analyzed else None,
-        "free_bytes": shutil.disk_usage(ROOT).free,
-    }
-
-
-def run_full_export(job_id, schema, table, output_dir, estimate, credentials):
-    global full_export_running
-    started = time.monotonic()
-    env = {
-        **os.environ,
-        "ORACLE_SCHEMA": schema,
-        "ORACLE_TABLE": table,
-        "ORACLE_MAX_ROWS": "all",
-        "ORACLE_FETCH_ARRAY_SIZE": "1000",
-        "EXPORT_PROGRESS": "1",
-        "PARQUET_OUTPUT_DIR": str(output_dir),
-        "ORACLE_USER": credentials[0], "ORACLE_PASSWORD": credentials[1],
-    }
-    with full_jobs_lock:
-        full_jobs[job_id]["state"] = "connecting"
-        full_jobs[job_id]["started_at"] = started
-    try:
-        process = subprocess.Popen(
-            ["bash", str(PROBE)], cwd=ROOT, env=env,
-            stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-            text=True, bufsize=1,
-        )
-        with full_jobs_lock:
-            full_jobs[job_id]["process"] = process
-            full_jobs[job_id]["state"] = "reading"
-        output_tail = ""
-        for line in process.stdout:
-            output_tail = (output_tail + line)[-MAX_OUTPUT:]
-            progress = re.search(r"EXPORT_PROGRESS rows=(\d+) batch=(\d+) state=([a-z_]+)", line)
-            if progress:
-                with full_jobs_lock:
-                    job = full_jobs[job_id]
-                    job["rows_processed"] = int(progress.group(1))
-                    job["current_batch"] = int(progress.group(2))
-                    job["state"] = progress.group(3)
-                    job["elapsed_ms"] = round((time.monotonic() - started) * 1000)
-        return_code = process.wait()
-        exported = EXPORT_RE.search(output_tail)
-        verified = VERIFY_RE.search(output_tail)
-        parquet_file = output_dir / "part-00001.parquet"
-        if return_code != 0 or not exported or not verified or not parquet_file.is_file():
-            shutil.rmtree(output_dir, ignore_errors=True)
-            with full_jobs_lock:
-                full_jobs[job_id].update({"state": "failed", "error": "Falló la exportación o la verificación Parquet."})
-            return
-        with full_jobs_lock:
-            full_jobs[job_id].update({
-                "state": "completed",
-                "rows_processed": int(exported.group(3)),
-                "columns": int(verified.group(2)),
-                "bytes_written": int(exported.group(5)),
-                "elapsed_ms": round(float(exported.group(7))),
-                "output_file": str(parquet_file.relative_to(ROOT)),
-                "download_url": f"/api/v1/full-exports/{job_id}/download",
-                "statistics": estimate,
-            })
-    except Exception:
-        shutil.rmtree(output_dir, ignore_errors=True)
-        with full_jobs_lock:
-            full_jobs[job_id].update({"state": "failed", "error": "No se pudo completar la exportación."})
-    finally:
-        with full_jobs_lock:
-            full_export_running = False
-
-
 def item_type_counts():
     with oracle_connection() as connection:
         with connection.cursor() as cursor:
@@ -371,60 +264,6 @@ def item_type_row_count(tipo):
         with connection.cursor() as cursor:
             cursor.execute("SELECT COUNT(*) FROM SIS.ITEMS WHERE TIPO = :tipo", tipo=tipo)
             return int(cursor.fetchone()[0])
-
-
-def convert_items_parquet_to_excel(parquet_path, excel_path, tipo, row_count):
-    import pyarrow.parquet as pq
-    from openpyxl import Workbook
-    from openpyxl.cell import WriteOnlyCell
-    from openpyxl.styles import Alignment, Font, PatternFill
-    from datetime import datetime, timezone
-
-    parquet = pq.ParquetFile(parquet_path)
-    if parquet.metadata.num_rows > 1_048_573:
-        raise ValueError("El tipo seleccionado supera el límite de filas de una hoja Excel.")
-    workbook = Workbook(write_only=True)
-    sheet = workbook.create_sheet("Items")
-    sheet.append([f"Oracle SIS.ITEMS | TIPO={tipo} | Registros: {row_count}"])
-    sheet.append([])
-    headers = parquet.schema_arrow.names
-    header_cells = []
-    for header in headers:
-        cell = WriteOnlyCell(sheet, value=header)
-        cell.font = Font(name="Aptos", size=10, bold=True, color="FFFFFF")
-        cell.fill = PatternFill("solid", fgColor="1F4E78")
-        header_cells.append(cell)
-    sheet.append(header_cells)
-    sheet.freeze_panes = "A4"
-    sheet.auto_filter.ref = f"A3:{excel_column(len(headers))}{row_count + 3}"
-    for batch in parquet.iter_batches(batch_size=1000):
-        for row in batch.to_pylist():
-            cells = []
-            for header, value in row.items():
-                if isinstance(value, datetime) and value.tzinfo is not None:
-                    value = value.astimezone(timezone.utc).replace(tzinfo=None)
-                if header in EXCEL_NUMERIC_COLUMNS and isinstance(value, str):
-                    try:
-                        from decimal import Decimal
-                        decimal_value = Decimal(value)
-                        digits = len(decimal_value.as_tuple().digits)
-                        if decimal_value == decimal_value.to_integral_value() and abs(decimal_value) <= 9_007_199_254_740_991:
-                            value = int(decimal_value)
-                        elif abs(decimal_value) < Decimal("1e12") and digits <= 15:
-                            value = float(decimal_value)
-                    except Exception:
-                        pass
-                if isinstance(value, str):
-                    cell = WriteOnlyCell(sheet, value=value)
-                    cell.data_type = "s"
-                    cells.append(cell)
-                else:
-                    cells.append(value)
-            sheet.append(cells)
-    sheet.column_dimensions["E"].width = 52
-    sheet.column_dimensions["A"].width = 12
-    sheet.column_dimensions["AB"].width = 22
-    workbook.save(excel_path)
 
 
 def force_text_cell(cell):
@@ -1348,75 +1187,6 @@ def save_item_decision(pair, decision, keep, run_id):
     return record
 
 
-def run_items_export(job_id, tipo, expected_rows, output_dir, credentials):
-    global items_export_running
-    started = time.monotonic()
-    parquet_dir = output_dir / "parquet"
-    parquet_dir.mkdir(parents=True, exist_ok=True)
-    env = {
-        **os.environ,
-        "ORACLE_SCHEMA": "SIS",
-        "ORACLE_TABLE": "ITEMS",
-        "ORACLE_FILTER_COLUMN": "TIPO",
-        "ORACLE_FILTER_VALUE": tipo,
-        "ORACLE_MAX_ROWS": "all",
-        "ORACLE_FETCH_ARRAY_SIZE": "1000",
-        "EXPORT_PROGRESS": "1",
-        "PARQUET_OUTPUT_DIR": str(parquet_dir),
-        "ORACLE_USER": credentials[0], "ORACLE_PASSWORD": credentials[1],
-    }
-    try:
-        with items_jobs_lock:
-            items_jobs[job_id]["state"] = "reading"
-        process = subprocess.Popen(
-            ["bash", str(PROBE)], cwd=ROOT, env=env,
-            stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-            text=True, bufsize=1,
-        )
-        output_tail = ""
-        for line in process.stdout:
-            output_tail = (output_tail + line)[-MAX_OUTPUT:]
-            progress = re.search(r"EXPORT_PROGRESS rows=(\d+) batch=(\d+) state=([a-z_]+)", line)
-            if progress:
-                with items_jobs_lock:
-                    items_jobs[job_id].update({
-                        "rows_processed": int(progress.group(1)),
-                        "current_batch": int(progress.group(2)),
-                        "state": progress.group(3),
-                    })
-        return_code = process.wait()
-        exported = EXPORT_RE.search(output_tail)
-        verified = VERIFY_RE.search(output_tail)
-        parquet_file = parquet_dir / "part-00001.parquet"
-        if return_code != 0 or not exported or not verified or not parquet_file.is_file():
-            raise RuntimeError("Falló la extracción Zig o la verificación Parquet.")
-        rows = int(exported.group(3))
-        excel_path = output_dir / "SIS_ITEMS_TIPO.xlsx"
-        with items_jobs_lock:
-            items_jobs[job_id].update({"state": "writing", "rows_processed": rows})
-        convert_items_parquet_to_excel(parquet_file, excel_path, tipo, rows)
-        shutil.rmtree(parquet_dir, ignore_errors=True)
-        with items_jobs_lock:
-            items_jobs[job_id].update({
-                "state": "completed",
-                "rows_processed": rows,
-                "columns": int(verified.group(2)),
-                "bytes_written": excel_path.stat().st_size,
-                "elapsed_ms": round((time.monotonic() - started) * 1000),
-                "output_file": str(excel_path.relative_to(ROOT)),
-                "download_url": f"/api/v1/items/exports/{job_id}/download",
-            })
-    except Exception as exc:
-        shutil.rmtree(output_dir, ignore_errors=True)
-        message = str(exc) if isinstance(exc, ValueError) else "No se pudo completar la exportación del tipo seleccionado."
-        with items_jobs_lock:
-            if job_id in items_jobs:
-                items_jobs[job_id].update({"state": "failed", "error": message})
-    finally:
-        with items_jobs_lock:
-            items_export_running = False
-
-
 def run_items_compare(job_id, tipo, threshold, expected_rows, output_dir, credentials):
     global items_compare_running
     started = time.monotonic()
@@ -1502,22 +1272,6 @@ def run_items_compare(job_id, tipo, threshold, expected_rows, output_dir, creden
     finally:
         with items_jobs_lock:
             items_compare_running = False
-
-
-def cleanup_expired_downloads():
-    now = time.time()
-    with downloads_lock:
-        expired = [token for token, record in downloads.items() if record["expires_at"] <= now]
-        for token in expired:
-            shutil.rmtree(downloads.pop(token)["directory"], ignore_errors=True)
-        active_directories = {record["directory"] for record in downloads.values()}
-    temp_root = Path(tempfile.gettempdir())
-    for directory in temp_root.glob("zig-proyecto-parquet-download-*"):
-        try:
-            if directory not in active_directories and now - directory.stat().st_mtime >= DOWNLOAD_TTL:
-                shutil.rmtree(directory, ignore_errors=True)
-        except FileNotFoundError:
-            pass
 
 
 def validate_oracle_login(username, password):
@@ -1664,7 +1418,6 @@ class Handler(BaseHTTPRequestHandler):
         return not origin or origin in allowed_origins
 
     def handle_get(self):
-        cleanup_expired_downloads()
         if not self.valid_local_request():
             self.send_error(403)
             return
@@ -1757,9 +1510,6 @@ class Handler(BaseHTTPRequestHandler):
             self.end_headers()
             self.wfile.write(contents)
             return
-        if path == "/api/v1/files/SIS_ITEMS_TIPO_I.xlsx":
-            self.download_sis_items_excel()
-            return
         if path == "/api/v1/items/types":
             self.catalog_item_types()
             return
@@ -1776,37 +1526,6 @@ class Handler(BaseHTTPRequestHandler):
             decision_filter = query.get("decision", [""])[0]
             filters["decision"] = decision_filter if decision_filter in ("all", "pending", "same", "different") else "pending"
             self.items_compare_status(match.group(1), page, filters)
-            return
-        match = re.fullmatch(r"/api/v1/items/exports/([0-9a-f]{32})(/download)?", path)
-        if match:
-            if match.group(2):
-                self.download_items_excel(match.group(1))
-            else:
-                self.items_export_status(match.group(1))
-            return
-        match = re.fullmatch(r"/api/v1/downloads/([A-Za-z0-9_-]{40,50})", path)
-        if match:
-            self.download_parquet(match.group(1))
-            return
-        match = re.fullmatch(r"/api/v1/full-exports/([0-9a-f]{32})(/download)?", path)
-        if match:
-            if match.group(2):
-                self.download_full_export(match.group(1))
-            else:
-                self.full_export_status(match.group(1))
-            return
-        if path == "/api/v1/schemas":
-            self.catalog_schemas()
-            return
-        match = re.fullmatch(r"/api/v1/schemas/([^/]+)/tables(?:/([^/]+))?", path)
-        if match:
-            schema, table = match.groups()
-            if not valid_identifier(schema) or (table is not None and not valid_identifier(table)):
-                self.send_json(400, {"error": "Identificador Oracle no válido."})
-            elif table is None:
-                self.catalog_tables(schema)
-            else:
-                self.catalog_columns(schema, table)
             return
         if path in ("/", "/items/compare", "/items/review", "/items-compare.html"):
             path = "/items-compare.html"
@@ -1832,38 +1551,11 @@ class Handler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(payload)
 
-    def download_sis_items_excel(self):
-        file_path = SIS_ITEMS_EXCEL.resolve()
-        if ROOT not in file_path.parents or not file_path.is_file():
-            self.send_json(404, {"error": "El Excel SIS.ITEMS tipo I no está disponible."})
-            return
-        try:
-            self.send_response(200)
-            self.send_header("Content-Type", "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")
-            self.send_header("Content-Length", str(file_path.stat().st_size))
-            self.send_header("Content-Disposition", 'attachment; filename="SIS_ITEMS_TIPO_I.xlsx"')
-            self.send_header("Cache-Control", "no-store")
-            self.send_header("X-Content-Type-Options", "nosniff")
-            self.end_headers()
-            with file_path.open("rb") as excel_file:
-                shutil.copyfileobj(excel_file, self.wfile, length=1024 * 1024)
-        except (BrokenPipeError, ConnectionResetError):
-            pass
-
     def catalog_item_types(self):
         try:
             self.send_json(200, {"items": item_type_counts()})
         except Exception:
             self.send_json(503, {"error": "No se pudo cargar el catálogo de tipos de SIS.ITEMS."})
-
-    def items_export_status(self, job_id):
-        with items_jobs_lock:
-            job = items_jobs.get(job_id)
-            if job is None:
-                self.send_json(404, {"error": "No se encontró la exportación."})
-                return
-            response = {key: value for key, value in job.items() if key != "output_file"}
-        self.send_json(200, response)
 
     def items_compare_status(self, job_id, page=1, filters=None):
         if comparison_run_state(job_id) in (None, "deleted"):
@@ -2135,8 +1827,8 @@ class Handler(BaseHTTPRequestHandler):
             self.send_json(404, {"error": "El tipo seleccionado ya no tiene registros."})
             return
         with items_jobs_lock:
-            if items_compare_running or items_export_running or full_export_running:
-                self.send_json(409, {"error": "Ya hay otra exportación o comparación en curso."})
+            if items_compare_running:
+                self.send_json(409, {"error": "Ya hay otra comparación en curso."})
                 return
             job_id = uuid.uuid4().hex
             output_dir = ITEM_EXPORT_ROOT / f"compare_{job_id}"
@@ -2218,232 +1910,7 @@ class Handler(BaseHTTPRequestHandler):
         })
         self.send_json(200, {"saved": True, **saved})
 
-    def download_items_excel(self, job_id):
-        with items_jobs_lock:
-            job = items_jobs.get(job_id)
-            if job is None or job.get("state") != "completed":
-                self.send_json(404, {"error": "El Excel no está listo para descargar."})
-                return
-            file_path = (ROOT / job["output_file"]).resolve()
-            filename = job["filename"]
-        if ITEM_EXPORT_ROOT.resolve() not in file_path.parents or not file_path.is_file():
-            self.send_json(404, {"error": "No se encontró el Excel generado."})
-            return
-        try:
-            self.send_response(200)
-            self.send_header("Content-Type", "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")
-            self.send_header("Content-Length", str(file_path.stat().st_size))
-            self.send_header("Content-Disposition", f'attachment; filename="{filename}"')
-            self.send_header("Cache-Control", "no-store")
-            self.send_header("X-Content-Type-Options", "nosniff")
-            self.end_headers()
-            with file_path.open("rb") as excel_file:
-                shutil.copyfileobj(excel_file, self.wfile, length=1024 * 1024)
-        except (BrokenPipeError, ConnectionResetError):
-            pass
-
-    def start_items_export(self, tipo):
-        global items_export_running
-        try:
-            row_count = item_type_row_count(tipo)
-        except Exception:
-            self.send_json(503, {"error": "No se pudo validar el tipo seleccionado en Oracle."})
-            return
-        if row_count == 0:
-            self.send_json(404, {"error": "El tipo seleccionado ya no tiene registros."})
-            return
-        with items_jobs_lock:
-            if items_export_running or items_compare_running or full_export_running:
-                self.send_json(409, {"error": "Ya hay una exportación de SIS.ITEMS en curso."})
-                return
-            job_id = uuid.uuid4().hex
-            output_dir = ITEM_EXPORT_ROOT / job_id
-            try:
-                output_dir.mkdir(parents=True, exist_ok=False)
-            except OSError:
-                self.send_json(507, {"error": "No se pudo preparar el directorio de salida."})
-                return
-            safe_type = re.sub(r"[^A-Za-z0-9_-]", "_", tipo)[:30] or "tipo"
-            filename = f"SIS_ITEMS_TIPO_{safe_type}.xlsx"
-            items_export_running = True
-            items_jobs[job_id] = {
-                "id": job_id,
-                "tipo": tipo,
-                "state": "queued",
-                "rows_processed": 0,
-                "expected_rows": row_count,
-                "current_batch": 0,
-                "filename": filename,
-                "created_at": time.time(),
-            }
-        worker = threading.Thread(
-            target=run_items_export,
-            args=(job_id, tipo, row_count, output_dir, request_context.credentials),
-            daemon=True,
-        )
-        worker.start()
-        self.send_json(202, {
-            "id": job_id,
-            "tipo": tipo,
-            "state": "queued",
-            "expected_rows": row_count,
-            "status_url": f"/api/v1/items/exports/{job_id}",
-        })
-
-    def download_parquet(self, token):
-        cleanup_expired_downloads()
-        with downloads_lock:
-            record = downloads.pop(token, None)
-        if record is None or not record["file"].is_file():
-            self.send_json(404, {"error": "La descarga ya expiró o fue utilizada."})
-            return
-        try:
-            self.send_response(200)
-            self.send_header("Content-Type", "application/vnd.apache.parquet")
-            self.send_header("Content-Length", str(record["file"].stat().st_size))
-            self.send_header("Content-Disposition", f'attachment; filename="{record["filename"]}"')
-            self.send_header("Cache-Control", "no-store")
-            self.send_header("X-Content-Type-Options", "nosniff")
-            self.end_headers()
-            with record["file"].open("rb") as parquet_file:
-                shutil.copyfileobj(parquet_file, self.wfile, length=1024 * 1024)
-        except (BrokenPipeError, ConnectionResetError):
-            pass
-        finally:
-            shutil.rmtree(record["directory"], ignore_errors=True)
-
-    def full_export_status(self, job_id):
-        with full_jobs_lock:
-            job = full_jobs.get(job_id)
-            if job is None:
-                self.send_json(404, {"error": "No se encontró la exportación."})
-                return
-            response = {key: value for key, value in job.items() if key not in ("process", "started_at", "statistics")}
-            response["estimated_rows"] = job["statistics"]["estimated_rows"]
-        self.send_json(200, response)
-
-    def download_full_export(self, job_id):
-        with full_jobs_lock:
-            job = full_jobs.get(job_id)
-            if job is None or job.get("state") != "completed":
-                self.send_json(404, {"error": "El archivo no está listo para descargar."})
-                return
-            file_path = (ROOT / job["output_file"]).resolve()
-            filename = f"{job['schema']}_{job['table']}.parquet"
-        if ROOT not in file_path.parents or not file_path.is_file():
-            self.send_json(404, {"error": "No se encontró el archivo Parquet."})
-            return
-        try:
-            self.send_response(200)
-            self.send_header("Content-Type", "application/vnd.apache.parquet")
-            self.send_header("Content-Length", str(file_path.stat().st_size))
-            self.send_header("Content-Disposition", f'attachment; filename="{filename}"')
-            self.send_header("Cache-Control", "no-store")
-            self.send_header("X-Content-Type-Options", "nosniff")
-            self.end_headers()
-            with file_path.open("rb") as parquet_file:
-                shutil.copyfileobj(parquet_file, self.wfile, length=1024 * 1024)
-        except (BrokenPipeError, ConnectionResetError):
-            pass
-
-    def start_full_export(self, schema, table):
-        global full_export_running
-        try:
-            estimate = estimate_table(schema, table)
-        except ValueError as exc:
-            self.send_json(422, {"error": str(exc)})
-            return
-        except Exception:
-            self.send_json(503, {"error": "No se pudieron consultar estadísticas Oracle para estimar el tamaño."})
-            return
-
-        required_bytes = int(estimate["estimated_raw_bytes"] * 1.5 + 512 * 1024 * 1024)
-        if required_bytes > estimate["free_bytes"]:
-            self.send_json(507, {
-                "error": "El espacio libre no ofrece margen suficiente para una exportación completa.",
-                **estimate,
-                "required_bytes": required_bytes,
-            })
-            return
-
-        with full_jobs_lock:
-            if full_export_running or items_export_running or items_compare_running:
-                self.send_json(409, {"error": "Ya hay una exportación completa en curso."})
-                return
-            job_id = uuid.uuid4().hex
-            output_dir = ROOT / "output" / "exports" / f"{schema}_{table}_{job_id[:8]}"
-            try:
-                output_dir.mkdir(parents=True, exist_ok=False)
-            except OSError:
-                self.send_json(507, {"error": "No se pudo crear el directorio de exportación."})
-                return
-            full_export_running = True
-            full_jobs[job_id] = {
-                "id": job_id, "schema": schema, "table": table,
-                "state": "queued", "rows_processed": 0, "current_batch": 0,
-                "bytes_written": 0, "elapsed_ms": 0,
-                "output_directory": str(output_dir.relative_to(ROOT)),
-                "statistics": estimate,
-            }
-        worker = threading.Thread(
-            target=run_full_export,
-            args=(job_id, schema, table, output_dir, estimate, request_context.credentials),
-            daemon=True,
-        )
-        worker.start()
-        self.send_json(202, {
-            "id": job_id,
-            "state": "queued",
-            "estimated_rows": estimate["estimated_rows"],
-            "estimated_raw_bytes": estimate["estimated_raw_bytes"],
-            "free_bytes": estimate["free_bytes"],
-            "required_bytes": required_bytes,
-            "output_directory": str(output_dir.relative_to(ROOT)),
-            "statistics_last_analyzed": estimate["last_analyzed"],
-        })
-
-    def catalog_schemas(self):
-        try:
-            with oracle_connection() as connection:
-                with connection.cursor() as cursor:
-                    cursor.execute("SELECT DISTINCT owner FROM all_tables ORDER BY owner")
-                    items = [{"name": row[0]} for row in cursor]
-            self.send_json(200, {"items": items})
-        except Exception:
-            self.send_json(503, {"error": "No se pudo consultar el catálogo Oracle local."})
-
-    def catalog_tables(self, schema):
-        try:
-            with oracle_connection() as connection:
-                with connection.cursor() as cursor:
-                    cursor.execute("SELECT table_name FROM all_tables WHERE owner = :owner ORDER BY table_name", owner=schema)
-                    items = [{"schema": schema, "name": row[0]} for row in cursor]
-            self.send_json(200, {"items": items})
-        except Exception:
-            self.send_json(503, {"error": "No se pudieron consultar las tablas visibles de ese esquema."})
-
-    def catalog_columns(self, schema, table):
-        try:
-            with oracle_connection() as connection:
-                with connection.cursor() as cursor:
-                    cursor.execute(
-                        "SELECT column_name, data_type, nullable, data_precision, data_scale, data_length "
-                        "FROM all_tab_columns WHERE owner = :owner AND table_name = :table_name ORDER BY column_id",
-                        owner=schema, table_name=table,
-                    )
-                    items = [{
-                        "name": row[0], "type": row[1], "nullable": row[2] == "Y",
-                        "precision": row[3], "scale": row[4], "byte_length": row[5],
-                    } for row in cursor]
-            if not items:
-                self.send_json(404, {"error": "La tabla no está visible para esta conexión."})
-                return
-            self.send_json(200, {"schema": schema, "name": table, "columns": items})
-        except Exception:
-            self.send_json(503, {"error": "No se pudieron consultar los metadatos de la tabla."})
-
     def handle_post(self):
-        cleanup_expired_downloads()
         if not self.valid_local_request():
             self.send_json(403, {"error": "Solicitud local no válida."})
             return
@@ -2559,75 +2026,7 @@ class Handler(BaseHTTPRequestHandler):
                 return
             self.start_items_compare(tipo, threshold, auto_same_threshold)
             return
-        if route == "/api/v1/items/exports":
-            tipo = payload.get("tipo")
-            if not isinstance(tipo, str) or not tipo or len(tipo) > 30 or "\x00" in tipo:
-                self.send_json(400, {"error": "Selecciona un tipo SIS.ITEMS válido."})
-                return
-            self.start_items_export(tipo)
-            return
-        schema = payload.get("schema", "TABLEAU")
-        table = payload.get("table", "ANALISISLABORATORIO")
-        if not isinstance(schema, str) or not isinstance(table, str) or not valid_identifier(schema) or not valid_identifier(table):
-            self.send_json(400, {"error": "Selecciona un esquema y una tabla válidos."})
-            return
-        if route == "/api/v1/full-exports":
-            self.start_full_export(schema, table)
-            return
-        started = time.monotonic()
-        cleanup_expired_downloads()
-        output_dir = Path(tempfile.mkdtemp(prefix="zig-proyecto-parquet-download-"))
-        try:
-            result = subprocess.run(
-                ["bash", str(PROBE)], cwd=ROOT, capture_output=True, text=True,
-                timeout=120, check=False,
-                env={**os.environ, "ORACLE_SCHEMA": schema, "ORACLE_TABLE": table,
-                     "PARQUET_OUTPUT_DIR": str(output_dir),
-                     "ORACLE_USER": request_context.credentials[0],
-                     "ORACLE_PASSWORD": request_context.credentials[1]},
-            )
-        except subprocess.TimeoutExpired:
-            shutil.rmtree(output_dir, ignore_errors=True)
-            self.send_json(504, {"error": "La prueba excedió el tiempo permitido."})
-            return
-        output = (result.stdout + result.stderr)[-MAX_OUTPUT:]
-        exported = EXPORT_RE.search(output)
-        verified = VERIFY_RE.search(output)
-        if result.returncode != 0 or not exported or not verified:
-            shutil.rmtree(output_dir, ignore_errors=True)
-            self.send_json(502, {"error": "Falló la conexión o la validación Oracle/Parquet. Revisa .env y los requisitos locales."})
-            return
-        if exported.group(1) != schema or exported.group(2) != table:
-            shutil.rmtree(output_dir, ignore_errors=True)
-            self.send_json(502, {"error": "El resultado no coincide con la tabla seleccionada."})
-            return
-        parquet_path = output_dir / "part-00001.parquet"
-        if not parquet_path.is_file():
-            shutil.rmtree(output_dir, ignore_errors=True)
-            self.send_json(502, {"error": "No se encontró el Parquet generado."})
-            return
-        token = secrets.token_urlsafe(32)
-        with downloads_lock:
-            downloads[token] = {
-                "directory": output_dir,
-                "file": parquet_path,
-                "filename": f"{schema}_{table}_muestra.parquet",
-                "expires_at": time.time() + DOWNLOAD_TTL,
-            }
-        self.send_json(200, {
-            "state": "completed",
-            "schema": exported.group(1),
-            "table": exported.group(2),
-            "rows": int(exported.group(3)),
-            "columns": int(verified.group(2)),
-            "bytes": int(exported.group(5)),
-            "elapsed_ms": round(float(exported.group(7)), 3),
-            "verification": "PyArrow abrió el Parquet correctamente",
-            "download_url": f"/api/v1/downloads/{token}",
-            "download_expires_in_seconds": DOWNLOAD_TTL,
-            "temporary_output_removed": False,
-            "wall_ms": round((time.monotonic() - started) * 1000, 1),
-        })
+        self.send_json(404, {"error": "Ruta no encontrada."})
 
     def handle_delete(self):
         if not self.valid_local_request():
@@ -2657,7 +2056,6 @@ class Handler(BaseHTTPRequestHandler):
 
 
 if __name__ == "__main__":
-    cleanup_expired_downloads()
     local_server = BoundedServer((LOCAL_HOST, PORT), Handler)
     print(f"Acceso local: http://localhost:{PORT}/", flush=True)
 
