@@ -79,6 +79,7 @@
             <div><strong>Herramientas del administrador</strong><p>Cualquier usuario Oracle puede revisar y empatar; cada decisión queda registrada con su autor. Solo el administrador puede reabrir decisiones guardadas.</p></div>
             <div class="assignment-downloads">
               <a id="merge-plan-template" class="download-link" download>Descargar reporte de empates</a>
+              <button id="pending-report" type="button" class="download-link transactions-refresh" title="Excel con los grupos que aún tienen artículos sin decidir: resumen por sección, grupos y artículos pendientes.">Descargar grupos pendientes</button>
               <button id="blocking-report" type="button" class="download-link transactions-refresh" title="Excel con los artículos de todo el tipo sin transacciones, con precio o costo en 0, sin movimiento reciente o con stock sin transacciones. No modifica Oracle.">Descargar candidatos a bloqueo</button>
               <button id="transactions-refresh" type="button" class="download-link transactions-refresh" title="Cuenta en SIS.TRANSACCIONES los movimientos de cada artículo de la comparación y guarda los valores de este momento. No modifica Oracle.">Consultar transacciones</button>
             </div>
@@ -1042,6 +1043,31 @@
         subsectionRestoredFor = `${currentJobId}:${section}`;
         loadGroups(1);
       });
+      // Descarga un Excel con fetch para poder mostrar los errores en la página.
+      async function downloadReport(button, path, fileName) {
+        if (!currentJobId) return;
+        const label = button.textContent;
+        button.disabled = true;
+        button.textContent = "Preparando reporte…";
+        try {
+          const response = await fetch(path);
+          if (!response.ok) throw new Error((await response.json()).error || "No se pudo generar el reporte.");
+          const url = URL.createObjectURL(await response.blob());
+          const link = document.createElement("a");
+          link.href = url;
+          link.download = fileName;
+          link.click();
+          setTimeout(() => URL.revokeObjectURL(url), 10000);
+        } catch (error) {
+          groupFeedback.textContent = error.message;
+          groupFeedback.hidden = false;
+        } finally {
+          button.textContent = label;
+          button.disabled = false;
+        }
+      }
+      const pendingReport = document.querySelector("#pending-report");
+      pendingReport.addEventListener("click", () => downloadReport(pendingReport, `/api/v1/items/compare/${currentJobId}/pending-groups`, `SIS_ITEMS_GRUPOS_PENDIENTES_${currentJobId}.xlsx`));
       const blockingReport = document.querySelector("#blocking-report");
       blockingReport.addEventListener("click", async () => {
         if (!currentJobId) return;

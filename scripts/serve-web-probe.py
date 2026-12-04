@@ -636,6 +636,158 @@ def blocking_suggestion(flags, review):
     return "Revisar precio y costo"
 
 
+def block_candidate_label(item, transactions):
+    """Mismos criterios que la marca de las tarjetas y el reporte de bloqueo."""
+    def is_zero(value):
+        if value is None or str(value).strip() == "":
+            return True
+        try:
+            return float(value) == 0
+        except ValueError:
+            return False
+    zero_value = is_zero(item.get("PRECIO_DE_VENTA")) or is_zero(item.get("COSTO_PROMEDIO"))
+    no_transactions = transactions is not None and transactions["count"] == 0
+    try:
+        stock = float(item.get("STOCK1") or 0) + float(item.get("STOCK2") or 0)
+    except ValueError:
+        stock = 0
+    if no_transactions and stock > 0:
+        return "Stock sin transacciones · no bloquear todavía"
+    if no_transactions and zero_value:
+        return "Candidato fuerte a bloquear"
+    if no_transactions:
+        return "Candidato a bloquear"
+    if zero_value:
+        return "Candidato a bloquear · valor 0"
+    return ""
+
+
+def write_report_sheet(sheet, title, note, headers, rows, text_headers=(), widths=None):
+    """Hoja con título, nota, encabezados con filtro y celdas de texto seguras."""
+    from openpyxl.styles import Alignment, Font, PatternFill
+    sheet.sheet_view.showGridLines = False
+    sheet.append([title])
+    sheet["A1"].font = Font(bold=True, size=14, color="FFFFFF")
+    sheet["A1"].fill = PatternFill("solid", fgColor="176B55")
+    sheet.merge_cells(start_row=1, start_column=1, end_row=1, end_column=max(2, len(headers)))
+    sheet.append([note])
+    sheet["A2"].font = Font(italic=True, color="365854")
+    sheet.append(headers)
+    for cell in sheet[3]:
+        cell.font = Font(bold=True, color="FFFFFF")
+        cell.fill = PatternFill("solid", fgColor="1F4E78")
+        cell.alignment = Alignment(wrap_text=True, vertical="center")
+    for values in rows:
+        sheet.append(values)
+        for cell, header in zip(sheet[sheet.max_row], headers):
+            if header in text_headers and cell.value is not None:
+                cell.value = str(cell.value)
+                cell.number_format = "@"
+            if header.startswith(("RESUMEN", "DESCRIPCION")):
+                cell.alignment = Alignment(wrap_text=True, vertical="top")
+            force_text_cell(cell)
+    sheet.freeze_panes = "A4"
+    sheet.auto_filter.ref = f"A3:{excel_column(len(headers))}{max(3, sheet.max_row)}"
+    for index, header in enumerate(headers, 1):
+        sheet.column_dimensions[excel_column(index)].width = (widths or {}).get(header, max(12, min(24, len(header) + 3)))
+
+
+def as_number(value):
+    """Número para el Excel; la comparación guarda precios y costos como texto."""
+    if value is None or str(value).strip() == "":
+        return None
+    try:
+        number = float(value)
+    except (TypeError, ValueError):
+        return value
+    return int(number) if number.is_integer() else number
+
+
+def pending_groups_workbook(run_id, credentials, generated_by):
+    """Excel de los grupos que aún tienen artículos sin decidir. Solo lee."""
+    from openpyxl import Workbook
+    run = load_comparison_run(run_id)
+    if run is None or run.get("state") != "completed":
+        return None
+    groups = build_comparison_groups(run_id, run["results"], run.get("auto_same_threshold", 94))
+    attach_group_decisions(run_id, groups)
+    names = load_section_names(credentials)
+    checked_at, _checked_by, transaction_counts = load_item_transactions(run_id)
+    pending = [group for group in groups if group.get("pending_keys")]
+    group_rows, item_rows, by_section = [], [], {}
+    for group in pending:
+        pending_keys = {item_pk_tuple(pk) for pk in group["pending_keys"]}
+        sections = sorted({section_codes(member["pk"])[0] for member in group["members"]})
+        subsections = sorted({section_codes(member["pk"]) for member in group["members"]})
+        untouched = not group.get("subgroups") and not group.get("skipped_members")
+        in_use = ", ".join(other["username"] for other in group_presence_others(run_id, group["id"], ""))
+        pending_members = [member for member in group["members"] if item_pk_tuple(member["pk"]) in pending_keys]
+        summary = " · ".join(dict.fromkeys(str(member["item"].get("DESCRIPCION") or "").strip() for member in pending_members))
+        group_rows.append([
+            group["id"], "Sin revisar" if untouched else "Parcialmente revisado",
+            " | ".join(f"{code} {names['sections'].get(code, '')}".strip() for code in sections),
+            " | ".join(f"{scc}/{sbs} {names['subsections'].get((scc, sbs), '')}".strip() for scc, sbs in subsections),
+            "SI" if len(sections) > 1 else "NO", len(group["members"]), len(pending_keys),
+            sum(len(json.loads(subgroup["members_json"])) for subgroup in group.get("subgroups", [])),
+            len(group.get("skipped_members", [])), group["max_score"], group["min_score"], in_use,
+            summary[:500] + ("..." if len(summary) > 500 else ""), run_id,
+        ])
+        for member in pending_members:
+            item = member["item"]
+            movement = item_transactions(checked_at, transaction_counts, member["pk"])
+            section_name, subsection_name = section_label(member["pk"], names)
+            item_rows.append([
+                group["id"], *(member["pk"].get(field) for field in ITEM_PRIMARY_KEY_FIELDS), item.get("DESCRIPCION"),
+                section_name, subsection_name, movement["count"] if movement else None,
+                (movement or {}).get("last"), as_number(item.get("PRECIO_DE_VENTA")), as_number(item.get("COSTO_PROMEDIO")),
+                block_candidate_label(item, movement),
+            ])
+        for code in sections:
+            entry = by_section.setdefault(code, [code, names["sections"].get(code, ""), 0, 0, 0])
+            entry[2] += 1
+            entry[3] += untouched
+            entry[4] += sum(1 for member in pending_members if section_codes(member["pk"])[0] == code)
+
+    workbook = Workbook()
+    summary_sheet = workbook.active
+    summary_sheet.title = "Resumen"
+    write_report_sheet(summary_sheet, f"GRUPOS PENDIENTES · SIS.ITEMS TIPO {run['tipo']}",
+                       "Grupos con al menos un artículo sin decidir. Reporte de consulta: no modifica nada.",
+                       ["DATO", "VALOR"], [
+                           ["Comparación", run_id],
+                           ["Generado el", time.strftime("%Y-%m-%d %H:%M:%S")],
+                           ["Generado por", generated_by or ""],
+                           ["Grupos de la comparación", len(groups)],
+                           ["Grupos pendientes", len(pending)],
+                           ["  · sin revisar", sum(1 for row in group_rows if row[1] == "Sin revisar")],
+                           ["  · parcialmente revisados", sum(1 for row in group_rows if row[1] != "Sin revisar")],
+                           ["Artículos pendientes", len(item_rows)],
+                           ["Transacciones consultadas el", checked_at[:10] if checked_at else "Sin consultar"],
+                       ], widths={"DATO": 34, "VALOR": 60})
+    write_report_sheet(workbook.create_sheet("Por sección"), "GRUPOS PENDIENTES POR SECCIÓN",
+                       "Un grupo que mezcla secciones cuenta en cada sección que toca.",
+                       ["SECCION", "NOMBRE", "GRUPOS_PENDIENTES", "GRUPOS_SIN_REVISAR", "ARTICULOS_PENDIENTES"],
+                       sorted(by_section.values(), key=lambda row: (-row[2], row[0])), text_headers={"SECCION"},
+                       widths={"NOMBRE": 46})
+    write_report_sheet(workbook.create_sheet("Grupos pendientes"), "GRUPOS CON ARTÍCULOS SIN DECIDIR",
+                       "«Sin revisar»: nadie ha tomado decisiones. «Parcialmente revisado»: tiene decisiones pero quedan artículos.",
+                       ["ID_GRUPO", "ESTADO", "SECCIONES", "SUBSECCIONES", "ENTRE_SECCIONES", "ARTICULOS", "PENDIENTES",
+                        "CONFIRMADOS", "NO_EMPATABLES", "PUNTAJE_MAXIMO", "PUNTAJE_MINIMO", "EN_REVISION_POR",
+                        "RESUMEN_PENDIENTES", "ID_COMPARACION"],
+                       sorted(group_rows, key=lambda row: (row[2], -row[9])),
+                       text_headers={"ID_GRUPO", "ID_COMPARACION"},
+                       widths={"ID_GRUPO": 27, "ESTADO": 22, "SECCIONES": 40, "SUBSECCIONES": 46, "RESUMEN_PENDIENTES": 80, "ID_COMPARACION": 35})
+    write_report_sheet(workbook.create_sheet("Artículos pendientes"), "ARTÍCULOS SIN DECIDIR",
+                       "Una fila por artículo pendiente, con su grupo para encontrarlo en la aplicación.",
+                       ["ID_GRUPO", *ITEM_PRIMARY_KEY_FIELDS, "DESCRIPCION", "SECCION", "SUBSECCION", "TRANSACCIONES",
+                        "ULTIMA_TRANSACCION", "PRECIO_DE_VENTA", "COSTO_PROMEDIO", "MARCA_BLOQUEO"],
+                       item_rows, text_headers={"ID_GRUPO", *ITEM_PRIMARY_KEY_FIELDS},
+                       widths={"ID_GRUPO": 27, "DESCRIPCION": 46, "SECCION": 34, "SUBSECCION": 34, "MARCA_BLOQUEO": 34})
+    stream = BytesIO()
+    workbook.save(stream)
+    return stream.getvalue()
+
+
 def blocking_report_workbook(run_id, credentials):
     """Excel de artículos del TIPO candidatos a bloqueo. Lee SIS.ITEMS en el
     momento y usa la foto de transacciones guardada; no modifica Oracle."""
@@ -1506,7 +1658,7 @@ class Handler(BaseHTTPRequestHandler):
         if path.startswith("/api/"):
             comparison_get = (
                 path in ("/api/v1/session", "/api/v1/items/types", "/api/v1/items/compare/runs")
-                or re.fullmatch(r"/api/v1/items/compare/[0-9a-f]{32}(?:/groups|/merge-plan|/blocking-report)?", path)
+                or re.fullmatch(r"/api/v1/items/compare/[0-9a-f]{32}(?:/groups|/merge-plan|/blocking-report|/pending-groups)?", path)
             )
             if not comparison_get:
                 self.send_json(404, {"error": "Esta aplicación está habilitada solo para comparar descripciones."})
@@ -1552,6 +1704,24 @@ class Handler(BaseHTTPRequestHandler):
                 self.send_json(400, {"error": "La subsección solicitada no es válida."})
                 return
             self.items_compare_groups(groups_match.group(1), page, decision_filter, search, focus_group or None, section, subsection)
+            return
+        pending_match = re.fullmatch(r"/api/v1/items/compare/([0-9a-f]{32})/pending-groups", path)
+        if pending_match:
+            if request_context.username.casefold() != COMPARISON_RUNNER_USER:
+                self.send_json(403, {"error": "Solo la cuenta responsable puede descargar el reporte de grupos pendientes."})
+                return
+            contents = pending_groups_workbook(pending_match.group(1), request_context.credentials, request_context.username)
+            if contents is None:
+                self.send_json(404, {"error": "La comparación no está disponible."})
+                return
+            self.send_response(200)
+            self.send_header("Content-Type", "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")
+            self.send_header("Content-Disposition", f"attachment; filename=SIS_ITEMS_GRUPOS_PENDIENTES_{pending_match.group(1)}.xlsx")
+            self.send_header("Content-Length", str(len(contents)))
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("X-Content-Type-Options", "nosniff")
+            self.end_headers()
+            self.wfile.write(contents)
             return
         blocking_match = re.fullmatch(r"/api/v1/items/compare/([0-9a-f]{32})/blocking-report", path)
         if blocking_match:

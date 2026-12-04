@@ -144,6 +144,14 @@ bloquear · valor 0» (precio o costo en 0) y «Stock sin transacciones · no
 bloquear todavía». El motivo aparece al pasar el cursor. Sin foto de
 transacciones solo se marca el valor en 0.
 
+El administrador puede descargar «Grupos pendientes», un Excel con los grupos
+que aún tienen artículos sin decidir. Tiene un resumen, una hoja por sección
+(grupos pendientes, sin revisar y artículos pendientes; un grupo entre
+secciones cuenta en cada una), una fila por grupo con su estado («Sin revisar»
+si nadie ha decidido nada, «Parcialmente revisado» si quedan artículos), sus
+secciones, puntajes y quién está en él, y una fila por artículo pendiente con su
+grupo, transacciones y marca de candidato a bloqueo. Solo lee.
+
 El administrador puede descargar «Candidatos a bloqueo», un Excel que cubre
 todos los artículos del `TIPO` de la comparación, no solo los de los grupos. Lee
 `SIS.ITEMS` en el momento y usa la foto de transacciones, que ahora guarda todo
