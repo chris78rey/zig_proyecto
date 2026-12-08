@@ -33,9 +33,14 @@ comparar descripciones de `SIS.ITEMS`, y solo responde estas rutas:
   `POST /api/v1/items/compare/{id}/groups/decisions`,
   `POST /api/v1/items/compare/{id}/decisions`.
 - `GET /api/v1/items/compare/{id}/merge-plan`,
-  `GET /api/v1/items/compare/{id}/pending-groups` y
+  `GET /api/v1/items/compare/{id}/pending-groups`,
+  `GET /api/v1/items/compare/{id}/inactive-items` y
   `GET /api/v1/items/compare/{id}/blocking-report` (solo el administrador;
-  `blocking-report` responde `409` si falta la foto de transacciones del tipo).
+  `blocking-report` responde `409` si falta la foto de transacciones del tipo e
+  `inactive-items` si la comparación es anterior al filtro de inactivos).
+  `GET /api/v1/items/compare/{id}` incluye `activity_cutoff`, `compared_count` y
+  `excluded_count`, y el estado intermedio `transactions` mientras se consulta
+  `SIS.TRANSACCIONES` antes de comparar.
 - `POST /api/v1/items/compare/{id}/transactions` (solo la cuenta responsable):
   cuenta en `SIS.TRANSACCIONES` los movimientos de cada artículo de la comparación
   y guarda esa foto en SQLite.
