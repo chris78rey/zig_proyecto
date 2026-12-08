@@ -46,6 +46,11 @@ MAX_OUTPUT = 8192
 # Un artículo con transacciones pero sin movimientos en este plazo se considera
 # "sin movimiento reciente" en el reporte de candidatos a bloqueo.
 STALE_MOVEMENT_DAYS = 730
+# Solo se comparan los artículos con algún movimiento desde el 1 de enero de
+# hace ACTIVITY_YEARS años (en 2026, desde el 1/1/2023). Los demás no entran en
+# la comparación y quedan en el listado de artículos inactivos.
+ACTIVITY_YEARS = 3
+EXCLUSION_REASONS = {"never": "Sin movimientos", "stale": "Sin movimientos desde antes del corte"}
 TRANSACTION_QUERY_TIMEOUT_MS = 5 * 60 * 1000
 IDENTIFIER = re.compile(r"^[A-Za-z][A-Za-z0-9_$#]{0,29}$")
 
@@ -75,13 +80,15 @@ def log_event(message):
 
 def load_lan_config():
     """Devuelve la configuración LAN o None. La LAN solo se habilita de forma
-    explícita y siempre con TLS; un valor inválido nunca impide el acceso local."""
+    explícita y con TLS, salvo que WEB_LAN_INSECURE_HTTP=1 pida HTTP sin cifrar;
+    un valor inválido nunca impide el acceso local."""
     host = os.environ.get("WEB_LAN_HOST", "").strip()
     if not host:
         return None
     cidr = os.environ.get("WEB_LAN_CIDR", "").strip()
     cert = os.environ.get("WEB_TLS_CERT", "").strip()
     key = os.environ.get("WEB_TLS_KEY", "").strip()
+    insecure_http = os.environ.get("WEB_LAN_INSECURE_HTTP", "").strip() == "1"
     try:
         if not cidr:
             raise ValueError("falta WEB_LAN_CIDR")
@@ -93,16 +100,23 @@ def load_lan_config():
             raise ValueError(f"WEB_LAN_CIDR debe ser una red privada /{LAN_MIN_PREFIX} o más estrecha")
         if address not in network:
             raise ValueError("WEB_LAN_HOST debe pertenecer a WEB_LAN_CIDR")
-        if not cert or not key:
-            raise ValueError("faltan WEB_TLS_CERT y WEB_TLS_KEY; la LAN solo se sirve con TLS")
-        context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
-        context.minimum_version = ssl.TLSVersion.TLSv1_2
-        # Las rutas relativas se resuelven desde la raíz del proyecto.
-        context.load_cert_chain(ROOT / cert, ROOT / key)
+        if insecure_http:
+            if cert or key:
+                raise ValueError("WEB_LAN_INSECURE_HTTP=1 no admite WEB_TLS_CERT ni WEB_TLS_KEY")
+            context = None
+        else:
+            if not cert or not key:
+                raise ValueError("faltan WEB_TLS_CERT y WEB_TLS_KEY; la LAN se sirve con TLS "
+                                 "salvo WEB_LAN_INSECURE_HTTP=1")
+            context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+            context.minimum_version = ssl.TLSVersion.TLSv1_2
+            # Las rutas relativas se resuelven desde la raíz del proyecto.
+            context.load_cert_chain(ROOT / cert, ROOT / key)
     except (ValueError, OSError) as error:
         log_event(f"Acceso LAN deshabilitado: {error}")
         return None
-    return {"host": str(address), "network": network, "tls": context}
+    return {"host": str(address), "network": network, "tls": context,
+            "scheme": "https" if context else "http"}
 
 
 LAN = load_lan_config()
@@ -183,9 +197,19 @@ def init_review_db():
             db.execute("ALTER TABLE comparison_runs ADD COLUMN deleted_at TEXT")
         if "auto_same_threshold" not in run_columns:
             db.execute("ALTER TABLE comparison_runs ADD COLUMN auto_same_threshold INTEGER NOT NULL DEFAULT 94")
-        for column in ("transactions_checked_at", "transactions_checked_by", "transactions_scope"):
+        for column in ("transactions_checked_at", "transactions_checked_by", "transactions_scope", "activity_cutoff"):
             if column not in run_columns:
                 db.execute(f"ALTER TABLE comparison_runs ADD COLUMN {column} TEXT")
+        for column in ("compared_count", "excluded_count"):
+            if column not in run_columns:
+                db.execute(f"ALTER TABLE comparison_runs ADD COLUMN {column} INTEGER")
+        # Artículos que no entraron en la comparación por inactividad, con los
+        # valores de la foto de transacciones tomada al crearla.
+        db.execute("""CREATE TABLE IF NOT EXISTS comparison_excluded_items (
+            run_id TEXT NOT NULL, item_key TEXT NOT NULL, item TEXT NOT NULL,
+            reason TEXT NOT NULL, trn_count INTEGER NOT NULL, last_date TEXT,
+            PRIMARY KEY(run_id,item_key)
+        )""")
         db.execute("""CREATE TABLE IF NOT EXISTS item_transaction_counts (
             run_id TEXT NOT NULL, item_key TEXT NOT NULL, trn_count INTEGER NOT NULL,
             last_date TEXT, PRIMARY KEY(run_id,item_key)
@@ -240,7 +264,7 @@ def init_review_db():
         db.execute("CREATE INDEX IF NOT EXISTS idx_group_audit_run ON item_group_decision_audit(run_id, group_id, id)")
         db.execute("CREATE INDEX IF NOT EXISTS idx_comparison_runs_created ON comparison_runs(created_at DESC)")
         db.execute("CREATE INDEX IF NOT EXISTS idx_decision_audit_pair ON item_decision_audit(pair_id, id DESC)")
-        db.execute("UPDATE comparison_runs SET state='interrupted', error='El servidor se reinició antes de completar la comparación.' WHERE state IN ('queued','reading','comparing')")
+        db.execute("UPDATE comparison_runs SET state='interrupted', error='El servidor se reinició antes de completar la comparación.' WHERE state IN ('queued','reading','transactions','comparing')")
 
 
 init_review_db()
@@ -547,15 +571,41 @@ def section_progress(groups, names):
     return [stats[code] for code in sorted(stats)]
 
 
-def snapshot_item_transactions(run_id, tipo, credentials, username):
-    """Cuenta en SIS.TRANSACCIONES los movimientos de cada artículo de la comparación
-    y guarda esa foto en SQLite. Solo lee Oracle; los valores quedan fijos hasta
-    que se vuelva a consultar."""
+def activity_cutoff(today=None):
+    """1 de enero de hace ACTIVITY_YEARS años: avanza solo al cambiar de año."""
+    from datetime import date
+    today = today or date.today()
+    return date(today.year - ACTIVITY_YEARS, 1, 1)
+
+
+def split_inactive_items(records, counts, cutoff):
+    """Separa los artículos con movimientos desde el corte de los que no tienen
+    ninguno o cuyo último movimiento es anterior. counts: {clave: (total, "AAAA-MM-DD")}."""
+    cutoff_text = cutoff.isoformat()
+    active, inactive = [], []
+    for record in records:
+        total, last = counts.get(item_pk_tuple(record), (0, None))
+        if last and last >= cutoff_text:
+            active.append(record)
+        else:
+            inactive.append((record, "never" if total == 0 else "stale", total, last))
+    return active, inactive
+
+
+def store_excluded_items(run_id, inactive, cutoff, compared_count):
     with sqlite3.connect(ITEM_REVIEW_DB) as db:
-        run_keys = set()
-        for item_a, item_b in db.execute("SELECT item_a,item_b FROM comparison_candidates WHERE run_id=?", (run_id,)):
-            run_keys.add(item_pk_tuple(json.loads(item_a)))
-            run_keys.add(item_pk_tuple(json.loads(item_b)))
+        db.execute("DELETE FROM comparison_excluded_items WHERE run_id=?", (run_id,))
+        db.executemany(
+            "INSERT INTO comparison_excluded_items (run_id,item_key,item,reason,trn_count,last_date) VALUES (?,?,?,?,?,?)",
+            [(run_id, json.dumps(item_pk_tuple(record), ensure_ascii=False), json.dumps(record, ensure_ascii=False, default=str),
+              reason, total, last) for record, reason, total, last in inactive])
+        db.execute("UPDATE comparison_runs SET activity_cutoff=?,compared_count=?,excluded_count=? WHERE id=?",
+                   (cutoff.isoformat(), compared_count, len(inactive), run_id))
+
+
+def query_item_transactions(tipo, credentials):
+    """{clave: (total, última fecha)} de todos los artículos del TIPO con
+    movimientos en SIS.TRANSACCIONES. Solo lee Oracle."""
     counts = {}
     with oracle_connection(credentials) as connection:
         connection.call_timeout = TRANSACTION_QUERY_TIMEOUT_MS
@@ -572,6 +622,10 @@ def snapshot_item_transactions(run_id, tipo, credentials, username):
             for scc, sbs, codigo, total, last in cursor:
                 key = item_pk_tuple({"TIPO": tipo, "SBS_SCC_CODIGO": scc, "SBS_CODIGO": sbs, "CODIGO": codigo})
                 counts[key] = (int(total), last.strftime("%Y-%m-%d") if last else None)
+    return counts
+
+
+def store_item_transactions(run_id, counts, username):
     now = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
     # Se guardan todos los artículos del TIPO, no solo los de la comparación: el
     # reporte de candidatos a bloqueo cubre el catálogo completo.
@@ -582,6 +636,20 @@ def snapshot_item_transactions(run_id, tipo, credentials, username):
         db.execute("UPDATE comparison_runs SET transactions_checked_at=?,transactions_checked_by=?,transactions_scope='tipo' WHERE id=?", (now, username, run_id))
         db.execute("INSERT INTO comparison_run_audit (run_id,action,modified_by,modified_at) VALUES (?,?,?,?)",
                    (run_id, "transactions_snapshot", username, now))
+    return now
+
+
+def snapshot_item_transactions(run_id, tipo, credentials, username):
+    """Cuenta en SIS.TRANSACCIONES los movimientos de cada artículo de la comparación
+    y guarda esa foto en SQLite. Solo lee Oracle; los valores quedan fijos hasta
+    que se vuelva a consultar."""
+    with sqlite3.connect(ITEM_REVIEW_DB) as db:
+        run_keys = set()
+        for item_a, item_b in db.execute("SELECT item_a,item_b FROM comparison_candidates WHERE run_id=?", (run_id,)):
+            run_keys.add(item_pk_tuple(json.loads(item_a)))
+            run_keys.add(item_pk_tuple(json.loads(item_b)))
+    counts = query_item_transactions(tipo, credentials)
+    now = store_item_transactions(run_id, counts, username)
     return {"checked_at": now, "checked_by": username, "items_total": len(run_keys),
             "items_with_transactions": sum(1 for key in run_keys if key in counts)}
 
@@ -786,6 +854,80 @@ def pending_groups_workbook(run_id, credentials, generated_by):
     stream = BytesIO()
     workbook.save(stream)
     return stream.getvalue()
+
+
+INACTIVE_HEADERS = [*ITEM_PRIMARY_KEY_FIELDS, "DESCRIPCION", "SECCION", "SUBSECCION", "UNIDAD", "ESTADO", "STOCK1", "STOCK2",
+                    "AVISO_STOCK", "PRECIO_DE_VENTA", "COSTO_PROMEDIO", "TRANSACCIONES", "ULTIMA_TRANSACCION", "MOTIVO"]
+
+
+def inactive_items_workbook(run_id, credentials, generated_by):
+    """Excel de los artículos que no entraron en la comparación por inactividad.
+    Devuelve (contenido, problema). Usa la foto guardada al crear la comparación."""
+    from datetime import date
+    from openpyxl import Workbook
+    run = load_comparison_run(run_id)
+    if run is None or run.get("state") != "completed":
+        return None, "La comparación no está disponible."
+    if not run.get("activity_cutoff"):
+        return None, ("Esta comparación se creó antes de separar los artículos inactivos: "
+                      "crea una comparación nueva para obtener el listado.")
+    with sqlite3.connect(ITEM_REVIEW_DB) as db:
+        excluded = db.execute("SELECT item,reason,trn_count,last_date FROM comparison_excluded_items WHERE run_id=?",
+                              (run_id,)).fetchall()
+    names = load_section_names(credentials)
+    cutoff = date.fromisoformat(run["activity_cutoff"])
+    rows = {"never": [], "stale": []}
+    for item_json, reason, total, last in excluded:
+        item = json.loads(item_json)
+        try:
+            stock = float(item.get("STOCK1") or 0) + float(item.get("STOCK2") or 0)
+        except ValueError:
+            stock = 0
+        rows.setdefault(reason, []).append([
+            *(item.get(field) for field in ITEM_PRIMARY_KEY_FIELDS), item.get("DESCRIPCION"), *section_label(item, names),
+            item.get("UNIDAD"), item.get("ESTADO"), as_number(item.get("STOCK1")), as_number(item.get("STOCK2")),
+            "Tiene stock: revisar el saldo antes de bloquear" if stock > 0 else "",
+            as_number(item.get("PRECIO_DE_VENTA")), as_number(item.get("COSTO_PROMEDIO")), total,
+            date.fromisoformat(last) if last else None, EXCLUSION_REASONS.get(reason, reason),
+        ])
+    for values in rows.values():
+        values.sort(key=lambda row: (str(row[1]), str(row[2]), str(row[4])))
+    with_stock = sum(1 for values in rows.values() for row in values if row[11])
+    cutoff_text = cutoff.strftime("%d/%m/%Y")
+
+    workbook = Workbook()
+    summary = workbook.active
+    summary.title = "Resumen"
+    write_report_sheet(summary, f"ARTÍCULOS INACTIVOS · SIS.ITEMS TIPO {run['tipo']}",
+                       f"Artículos que no entraron en la comparación: sin movimientos desde el {cutoff_text}. Reporte de consulta: no modifica nada.",
+                       ["DATO", "VALOR"], [
+                           ["Comparación", run_id],
+                           ["Generado el", time.strftime("%Y-%m-%d %H:%M:%S")],
+                           ["Generado por", generated_by or ""],
+                           ["Fecha de corte", cutoff_text],
+                           ["Transacciones consultadas al crear la comparación", (run.get("created_at") or "")[:10]],
+                           ["Artículos del tipo", run.get("rows_processed") or 0],
+                           ["Artículos comparados (activos)", run.get("compared_count") or 0],
+                           ["Artículos fuera de la comparación", len(excluded)],
+                           ["  · sin movimientos", len(rows["never"])],
+                           [f"  · sin movimientos desde el {cutoff_text}", len(rows["stale"])],
+                           ["  · de ellos, con stock", with_stock],
+                       ], widths={"DATO": 48, "VALOR": 46})
+    widths = {"DESCRIPCION": 46, "SECCION": 34, "SUBSECCION": 34, "AVISO_STOCK": 40, "MOTIVO": 30}
+    text_headers = {*ITEM_PRIMARY_KEY_FIELDS, "UNIDAD", "ESTADO"}
+    write_report_sheet(workbook.create_sheet("Sin movimientos"), "ARTÍCULOS SIN NINGUNA TRANSACCIÓN",
+                       "Nunca tuvieron un movimiento en SIS.TRANSACCIONES.",
+                       INACTIVE_HEADERS, rows["never"], text_headers=text_headers, widths=widths)
+    write_report_sheet(workbook.create_sheet(f"Inactivos antes de {cutoff.year}"), f"ARTÍCULOS SIN MOVIMIENTOS DESDE EL {cutoff_text}",
+                       f"Tuvieron movimientos, pero el último es anterior al {cutoff_text}.",
+                       INACTIVE_HEADERS, rows["stale"], text_headers=text_headers, widths=widths)
+    for sheet in workbook.worksheets[1:]:
+        for (cell,) in sheet.iter_rows(min_row=4, min_col=INACTIVE_HEADERS.index("ULTIMA_TRANSACCION") + 1,
+                                      max_col=INACTIVE_HEADERS.index("ULTIMA_TRANSACCION") + 1):
+            cell.number_format = "DD/MM/YYYY"
+    stream = BytesIO()
+    workbook.save(stream)
+    return stream.getvalue(), None
 
 
 def blocking_report_workbook(run_id, credentials):
@@ -1449,16 +1591,32 @@ def run_items_compare(job_id, tipo, threshold, expected_rows, output_dir, creden
         import pyarrow.parquet as pq
         columns = list(dict.fromkeys((*ITEM_PRIMARY_KEY_FIELDS, "DESCRIPCION", "UNIDAD", "ESTADO", "STOCK1", "STOCK2", "STOCK_COMPROMETIDO", "COSTO_PROMEDIO", "PRECIO_DE_VENTA")))
         records = pq.read_table(parquet_file, columns=columns).to_pylist()
-        pairs, candidate_count = compare_item_records(records, threshold)
+        # Antes de comparar se toma la foto de transacciones: solo entran los
+        # artículos con movimientos desde el corte; el resto va al listado aparte.
+        with items_jobs_lock:
+            items_compare_jobs[job_id]["state"] = "transactions"
+            created_by = items_compare_jobs[job_id].get("created_by", "desconocido")
+        update_comparison_run(job_id, "transactions")
+        try:
+            counts = query_item_transactions(tipo, credentials)
+        except oracledb.Error as error:
+            log_event(f"comparación {job_id}: no se pudo consultar SIS.TRANSACCIONES ({type(error).__name__})")
+            raise ValueError("No se pudo consultar SIS.TRANSACCIONES para separar los artículos inactivos; vuelve a intentarlo.") from error
+        cutoff = activity_cutoff()
+        active, inactive = split_inactive_items(records, counts, cutoff)
+        store_excluded_items(job_id, inactive, cutoff, len(active))
+        with items_jobs_lock:
+            items_compare_jobs[job_id].update({"state": "comparing", "activity_cutoff": cutoff.isoformat(),
+                                               "compared_count": len(active), "excluded_count": len(inactive)})
+        update_comparison_run(job_id, "comparing")
+        pairs, candidate_count = compare_item_records(active, threshold)
         persist_comparison_results(job_id, pairs, len(records), candidate_count)
         persisted = True
         try:
-            with items_jobs_lock:
-                created_by = items_compare_jobs[job_id].get("created_by", "desconocido")
-            snapshot_item_transactions(job_id, tipo, credentials, created_by)
-        except Exception as error:
+            store_item_transactions(job_id, counts, created_by)
+        except sqlite3.Error as error:
             # La comparación sirve igual sin la foto; se puede consultar después.
-            log_event(f"comparación {job_id}: no se pudo consultar SIS.TRANSACCIONES ({type(error).__name__})")
+            log_event(f"comparación {job_id}: no se pudo guardar la foto de transacciones ({type(error).__name__})")
         pairs = attach_item_decisions(pairs)
         attach_decision_audit(pairs)
         shutil.rmtree(output_dir, ignore_errors=True)
@@ -1526,7 +1684,7 @@ class BoundedServer(ThreadingHTTPServer):
         super().__init__(address, handler)
         self.lan = lan
         self.slots = threading.BoundedSemaphore(MAX_CONNECTIONS)
-        if lan:
+        if lan and lan["tls"]:
             # El handshake se hace en el hilo de la conexión, con timeout,
             # para que un cliente lento no bloquee el accept.
             self.socket = lan["tls"].wrap_socket(self.socket, server_side=True, do_handshake_on_connect=False)
@@ -1595,7 +1753,7 @@ class Handler(BaseHTTPRequestHandler):
         self.guarded(self.handle_delete)
 
     def cookie_flags(self):
-        return "HttpOnly; SameSite=Strict; Path=/" + ("; Secure" if self.server.lan else "")
+        return "HttpOnly; SameSite=Strict; Path=/" + ("; Secure" if self.server.lan and self.server.lan["tls"] else "")
 
     def log_message(self, _format, *_args):
         # Evita guardar rutas/errores de los trabajos en logs innecesarios.
@@ -1620,7 +1778,7 @@ class Handler(BaseHTTPRequestHandler):
             return False
         if lan:
             allowed_hosts = {f"{lan['host']}:{PORT}"}
-            allowed_origins = {f"https://{lan['host']}:{PORT}"}
+            allowed_origins = {f"{lan['scheme']}://{lan['host']}:{PORT}"}
             if client not in lan["network"]:
                 return False
         else:
@@ -1658,7 +1816,7 @@ class Handler(BaseHTTPRequestHandler):
         if path.startswith("/api/"):
             comparison_get = (
                 path in ("/api/v1/session", "/api/v1/items/types", "/api/v1/items/compare/runs")
-                or re.fullmatch(r"/api/v1/items/compare/[0-9a-f]{32}(?:/groups|/merge-plan|/blocking-report|/pending-groups)?", path)
+                or re.fullmatch(r"/api/v1/items/compare/[0-9a-f]{32}(?:/groups|/merge-plan|/blocking-report|/pending-groups|/inactive-items)?", path)
             )
             if not comparison_get:
                 self.send_json(404, {"error": "Esta aplicación está habilitada solo para comparar descripciones."})
@@ -1717,6 +1875,24 @@ class Handler(BaseHTTPRequestHandler):
             self.send_response(200)
             self.send_header("Content-Type", "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")
             self.send_header("Content-Disposition", f"attachment; filename=SIS_ITEMS_GRUPOS_PENDIENTES_{pending_match.group(1)}.xlsx")
+            self.send_header("Content-Length", str(len(contents)))
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("X-Content-Type-Options", "nosniff")
+            self.end_headers()
+            self.wfile.write(contents)
+            return
+        inactive_match = re.fullmatch(r"/api/v1/items/compare/([0-9a-f]{32})/inactive-items", path)
+        if inactive_match:
+            if request_context.username.casefold() != COMPARISON_RUNNER_USER:
+                self.send_json(403, {"error": "Solo la cuenta responsable puede descargar el listado de artículos inactivos."})
+                return
+            contents, problem = inactive_items_workbook(inactive_match.group(1), request_context.credentials, request_context.username)
+            if contents is None:
+                self.send_json(404 if problem == "La comparación no está disponible." else 409, {"error": problem})
+                return
+            self.send_response(200)
+            self.send_header("Content-Type", "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")
+            self.send_header("Content-Disposition", f"attachment; filename=SIS_ITEMS_ARTICULOS_INACTIVOS_{inactive_match.group(1)}.xlsx")
             self.send_header("Content-Length", str(len(contents)))
             self.send_header("Cache-Control", "no-store")
             self.send_header("X-Content-Type-Options", "nosniff")
@@ -2387,7 +2563,8 @@ if __name__ == "__main__":
                     warned = True
                 time.sleep(LAN_BIND_RETRY_SECONDS)
                 continue
-            print(f"Acceso LAN: https://{LAN['host']}:{PORT}/ (solo {LAN['network']})", flush=True)
+            print(f"Acceso LAN: {LAN['scheme']}://{LAN['host']}:{PORT}/ (solo {LAN['network']})"
+                  + ("" if LAN["tls"] else " SIN CIFRAR"), flush=True)
             try:
                 lan_server.serve_forever()
             finally:

@@ -4,7 +4,8 @@ Contrato para `src/web` y la interfaz. JSON UTF-8; todas las rutas se sirven
 desde el mismo origen local. El servidor escucha en `127.0.0.1` por defecto.
 El acceso desde la LAN es opcional, solo por HTTPS y restringido a la red
 indicada: requiere `WEB_LAN_HOST`, `WEB_LAN_CIDR`, `WEB_TLS_CERT` y
-`WEB_TLS_KEY` (ver `.env.example`). El login limita los intentos fallidos por
+`WEB_TLS_KEY` (ver `.env.example`). Con `WEB_LAN_INSECURE_HTTP=1` y sin
+certificado se sirve por HTTP sin cifrar. El login limita los intentos fallidos por
 IP y por usuario y los registra sin la contraseña.
 No habilitar CORS general. Los nombres Oracle se validan como identificadores y
 se pasan al adaptador mediante parámetros/quoting seguro, nunca interpolación
@@ -32,9 +33,14 @@ comparar descripciones de `SIS.ITEMS`, y solo responde estas rutas:
   `POST /api/v1/items/compare/{id}/groups/decisions`,
   `POST /api/v1/items/compare/{id}/decisions`.
 - `GET /api/v1/items/compare/{id}/merge-plan`,
-  `GET /api/v1/items/compare/{id}/pending-groups` y
+  `GET /api/v1/items/compare/{id}/pending-groups`,
+  `GET /api/v1/items/compare/{id}/inactive-items` y
   `GET /api/v1/items/compare/{id}/blocking-report` (solo el administrador;
-  `blocking-report` responde `409` si falta la foto de transacciones del tipo).
+  `blocking-report` responde `409` si falta la foto de transacciones del tipo e
+  `inactive-items` si la comparación es anterior al filtro de inactivos).
+  `GET /api/v1/items/compare/{id}` incluye `activity_cutoff`, `compared_count` y
+  `excluded_count`, y el estado intermedio `transactions` mientras se consulta
+  `SIS.TRANSACCIONES` antes de comparar.
 - `POST /api/v1/items/compare/{id}/transactions` (solo la cuenta responsable):
   cuenta en `SIS.TRANSACCIONES` los movimientos de cada artículo de la comparación
   y guarda esa foto en SQLite.

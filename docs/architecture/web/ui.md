@@ -134,8 +134,19 @@ una foto: se toma al crear la comparación y queda fija; Christian puede volver 
 tomarla con «Consultar transacciones». La consulta solo lee Oracle (un conteo
 agrupado por artículo para el `TIPO` de la comparación) y guarda el resultado en
 SQLite con fecha y responsable. El reporte de empates incluye las transacciones
-del origen y del maestro y la fecha de la consulta. Si la consulta falla al
-crear la comparación, esta se completa igual y las tarjetas no muestran el dato.
+del origen y del maestro y la fecha de la consulta.
+
+Solo se comparan los artículos activos: los que tienen algún movimiento desde
+el 1 de enero de hace tres años (en 2026, desde el 1/1/2023; el corte avanza
+solo al cambiar de año). Por eso la foto de transacciones se toma al crear la
+comparación, antes de agrupar; si esa consulta falla, la comparación falla y se
+puede volver a lanzar. Los artículos sin movimientos, o cuyo último movimiento
+es anterior al corte, no entran en ningún grupo y se guardan aparte con los
+valores de ese momento. El administrador los descarga con «Artículos
+inactivos»: un resumen y una hoja por motivo («Sin movimientos» e «Inactivos
+antes de AAAA»), con sección, stock, precio, costo, transacciones, última fecha
+y un aviso cuando el artículo tiene stock, para revisar el saldo antes de
+bloquearlo. Las comparaciones anteriores a este cambio no tienen el listado.
 
 Cada tarjeta de artículo lleva una marca con los mismos criterios del reporte
 de candidatos a bloqueo: «Candidato fuerte a bloquear» (sin transacciones y con
