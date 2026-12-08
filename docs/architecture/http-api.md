@@ -136,3 +136,17 @@ stack traces, SQL con datos, credenciales ni detalles sensibles del host.
 La primera versión usa polling de `GET` por simplicidad; los clientes pueden
 consultar cada 1–2 segundos y detener el polling en estado terminal. SSE puede
 añadirse después sin cambiar el recurso de progreso.
+
+## Validación de la homologación SGH – CUDIM
+
+Rutas de `/homologacion`. Exigen sesión, no usan Oracle y solo leen y escriben
+`output/homologacion-cudim/homologacion.sqlite3`. Detalle en
+`docs/architecture/homologacion-cudim.md`.
+
+| Ruta | Uso |
+|---|---|
+| `GET /api/v1/homologacion/summary` | Cruce publicado, conteos por estado, `username`, `is_admin`. `{"run": null}` si no hay cruce |
+| `GET /api/v1/homologacion/items?estado=&q=&page=` | Artículos de un estado (`por_revisar`, `sin_coincidencia`, `automaticos`, `validados`, `todos`), 25 por página |
+| `GET /api/v1/homologacion/cudim?q=` | Hasta 20 códigos CUDIM que contienen todas las palabras (mínimo 3 letras) |
+| `POST /api/v1/homologacion/decisions` | `{"codigo_sgh","decision","cudim"?,"nota"?}` con `decision` = `ACEPTAR`, `OTRO`, `SIN_CUDIM` o `REABRIR`. 409 si la validación es de otra persona y quien llama no es el responsable |
+| `GET /api/v1/homologacion/export` | Excel final. Solo el responsable (403 al resto) |
