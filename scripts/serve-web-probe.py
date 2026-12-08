@@ -75,13 +75,15 @@ def log_event(message):
 
 def load_lan_config():
     """Devuelve la configuración LAN o None. La LAN solo se habilita de forma
-    explícita y siempre con TLS; un valor inválido nunca impide el acceso local."""
+    explícita y con TLS, salvo que WEB_LAN_INSECURE_HTTP=1 pida HTTP sin cifrar;
+    un valor inválido nunca impide el acceso local."""
     host = os.environ.get("WEB_LAN_HOST", "").strip()
     if not host:
         return None
     cidr = os.environ.get("WEB_LAN_CIDR", "").strip()
     cert = os.environ.get("WEB_TLS_CERT", "").strip()
     key = os.environ.get("WEB_TLS_KEY", "").strip()
+    insecure_http = os.environ.get("WEB_LAN_INSECURE_HTTP", "").strip() == "1"
     try:
         if not cidr:
             raise ValueError("falta WEB_LAN_CIDR")
@@ -93,16 +95,23 @@ def load_lan_config():
             raise ValueError(f"WEB_LAN_CIDR debe ser una red privada /{LAN_MIN_PREFIX} o más estrecha")
         if address not in network:
             raise ValueError("WEB_LAN_HOST debe pertenecer a WEB_LAN_CIDR")
-        if not cert or not key:
-            raise ValueError("faltan WEB_TLS_CERT y WEB_TLS_KEY; la LAN solo se sirve con TLS")
-        context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
-        context.minimum_version = ssl.TLSVersion.TLSv1_2
-        # Las rutas relativas se resuelven desde la raíz del proyecto.
-        context.load_cert_chain(ROOT / cert, ROOT / key)
+        if insecure_http:
+            if cert or key:
+                raise ValueError("WEB_LAN_INSECURE_HTTP=1 no admite WEB_TLS_CERT ni WEB_TLS_KEY")
+            context = None
+        else:
+            if not cert or not key:
+                raise ValueError("faltan WEB_TLS_CERT y WEB_TLS_KEY; la LAN se sirve con TLS "
+                                 "salvo WEB_LAN_INSECURE_HTTP=1")
+            context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+            context.minimum_version = ssl.TLSVersion.TLSv1_2
+            # Las rutas relativas se resuelven desde la raíz del proyecto.
+            context.load_cert_chain(ROOT / cert, ROOT / key)
     except (ValueError, OSError) as error:
         log_event(f"Acceso LAN deshabilitado: {error}")
         return None
-    return {"host": str(address), "network": network, "tls": context}
+    return {"host": str(address), "network": network, "tls": context,
+            "scheme": "https" if context else "http"}
 
 
 LAN = load_lan_config()
@@ -1526,7 +1535,7 @@ class BoundedServer(ThreadingHTTPServer):
         super().__init__(address, handler)
         self.lan = lan
         self.slots = threading.BoundedSemaphore(MAX_CONNECTIONS)
-        if lan:
+        if lan and lan["tls"]:
             # El handshake se hace en el hilo de la conexión, con timeout,
             # para que un cliente lento no bloquee el accept.
             self.socket = lan["tls"].wrap_socket(self.socket, server_side=True, do_handshake_on_connect=False)
@@ -1595,7 +1604,7 @@ class Handler(BaseHTTPRequestHandler):
         self.guarded(self.handle_delete)
 
     def cookie_flags(self):
-        return "HttpOnly; SameSite=Strict; Path=/" + ("; Secure" if self.server.lan else "")
+        return "HttpOnly; SameSite=Strict; Path=/" + ("; Secure" if self.server.lan and self.server.lan["tls"] else "")
 
     def log_message(self, _format, *_args):
         # Evita guardar rutas/errores de los trabajos en logs innecesarios.
@@ -1620,7 +1629,7 @@ class Handler(BaseHTTPRequestHandler):
             return False
         if lan:
             allowed_hosts = {f"{lan['host']}:{PORT}"}
-            allowed_origins = {f"https://{lan['host']}:{PORT}"}
+            allowed_origins = {f"{lan['scheme']}://{lan['host']}:{PORT}"}
             if client not in lan["network"]:
                 return False
         else:
@@ -2387,7 +2396,8 @@ if __name__ == "__main__":
                     warned = True
                 time.sleep(LAN_BIND_RETRY_SECONDS)
                 continue
-            print(f"Acceso LAN: https://{LAN['host']}:{PORT}/ (solo {LAN['network']})", flush=True)
+            print(f"Acceso LAN: {LAN['scheme']}://{LAN['host']}:{PORT}/ (solo {LAN['network']})"
+                  + ("" if LAN["tls"] else " SIN CIFRAR"), flush=True)
             try:
                 lan_server.serve_forever()
             finally:
