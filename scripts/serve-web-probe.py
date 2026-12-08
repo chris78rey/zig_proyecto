@@ -25,6 +25,7 @@ import oracledb
 # Expresiones del acuerdo de salida con el exportador Zig (ver export_protocol.py).
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from export_protocol import EXPORT_RE, PROGRESS_RE, VERIFY_RE  # noqa: E402
+import homologacion_web  # noqa: E402  (validación SGH – CUDIM; no usa Oracle)
 
 ROOT = Path(__file__).resolve().parents[1]
 WEB = ROOT / "web"
@@ -1818,6 +1819,9 @@ class Handler(BaseHTTPRequestHandler):
                 path in ("/api/v1/session", "/api/v1/items/types", "/api/v1/items/compare/runs")
                 or re.fullmatch(r"/api/v1/items/compare/[0-9a-f]{32}(?:/groups|/merge-plan|/blocking-report|/pending-groups|/inactive-items)?", path)
             )
+            if path.startswith("/api/v1/homologacion/"):
+                self.homologation_get(path)
+                return
             if not comparison_get:
                 self.send_json(404, {"error": "Esta aplicación está habilitada solo para comparar descripciones."})
                 return
@@ -1958,6 +1962,8 @@ class Handler(BaseHTTPRequestHandler):
             return
         if path in ("/", "/items/compare", "/items/review", "/items-compare.html"):
             path = "/items-compare.html"
+        elif path in ("/homologacion", "/homologacion.html"):
+            path = "/homologacion.html"
         elif path in ("/probe", "/probe.html", "/items", "/items.html", "/index.html"):
             self.send_response(302)
             self.send_header("Location", "/items/compare")
@@ -1979,6 +1985,54 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header("X-Content-Type-Options", "nosniff")
         self.end_headers()
         self.wfile.write(payload)
+
+    def homologation_get(self, path):
+        """Lecturas de la validación SGH – CUDIM. Solo SQLite; no usa Oracle."""
+        query = parse_qs(urlsplit(self.path).query)
+        username = request_context.username
+        is_admin = username.casefold() == COMPARISON_RUNNER_USER
+        if path == "/api/v1/homologacion/summary":
+            self.send_json(200, {**homologacion_web.summary(), "username": username, "is_admin": is_admin})
+        elif path == "/api/v1/homologacion/items":
+            try:
+                page = int(query.get("page", ["1"])[0])
+            except ValueError:
+                page = 1
+            state = query.get("estado", ["por_revisar"])[0]
+            if state not in homologacion_web.STATES:
+                self.send_json(400, {"error": "El estado solicitado no es válido."})
+                return
+            self.send_json(200, homologacion_web.list_items(state, query.get("q", [""])[0], page, username, is_admin))
+        elif path == "/api/v1/homologacion/cudim":
+            self.send_json(200, {"results": homologacion_web.search_catalog(query.get("q", [""])[0])})
+        elif path == "/api/v1/homologacion/export":
+            if not is_admin:
+                self.send_json(403, {"error": "Solo la cuenta responsable puede descargar el Excel final."})
+                return
+            contents = homologacion_web.export_workbook(username)
+            if contents is None:
+                self.send_json(404, {"error": "Todavía no hay una homologación publicada."})
+                return
+            self.send_response(200)
+            self.send_header("Content-Type", "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")
+            self.send_header("Content-Disposition", "attachment; filename=HOMOLOGACION_CUDIM_VALIDADA.xlsx")
+            self.send_header("Content-Length", str(len(contents)))
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("X-Content-Type-Options", "nosniff")
+            self.end_headers()
+            self.wfile.write(contents)
+        else:
+            self.send_json(404, {"error": "Ruta no encontrada."})
+
+    def save_homologation_decision(self, payload):
+        username = request_context.username
+        try:
+            item = homologacion_web.save_decision(payload.get("codigo_sgh"), payload.get("decision"), payload.get("cudim"),
+                                                  payload.get("nota"), username, username.casefold() == COMPARISON_RUNNER_USER)
+        except homologacion_web.DecisionError as error:
+            self.send_json(error.status, {"error": str(error)})
+            return
+        self.send_json(200, {"item": item})
 
     def catalog_item_types(self):
         try:
@@ -2411,7 +2465,7 @@ class Handler(BaseHTTPRequestHandler):
         group_decision_match = re.fullmatch(r"/api/v1/items/compare/([0-9a-f]{32})/groups/decisions", route)
         transactions_match = re.fullmatch(r"/api/v1/items/compare/([0-9a-f]{32})/transactions", route)
         presence_match = re.fullmatch(r"/api/v1/items/compare/([0-9a-f]{32})/groups/([0-9a-f]{24})/presence", route)
-        allowed_routes = ("/api/v1/login", "/api/v1/logout", "/api/v1/items/compare")
+        allowed_routes = ("/api/v1/login", "/api/v1/logout", "/api/v1/items/compare", "/api/v1/homologacion/decisions")
         if route not in allowed_routes and decision_match is None and group_decision_match is None and transactions_match is None and presence_match is None:
             self.send_json(404, {"error": "Ruta no encontrada."})
             return
@@ -2474,6 +2528,9 @@ class Handler(BaseHTTPRequestHandler):
             self.send_header("Set-Cookie", f"zig_session=; {self.cookie_flags()}; Max-Age=0")
             self.end_headers()
             self.wfile.write(b'{"authenticated":false}')
+            return
+        if route == "/api/v1/homologacion/decisions":
+            self.save_homologation_decision(payload)
             return
         if decision_match:
             self.save_items_compare_decision(decision_match.group(1), payload)

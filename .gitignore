@@ -14,3 +14,10 @@ config/*.local.*
 # Generated Graphify data stays local unless intentionally exported
 graphify-out/
 
+
+# Python bytecode cache
+scripts/__pycache__/
+
+# Real CUDIM input workbooks hold hospital catalog and prices: keep them local
+cudim/*
+!cudim/plantilla_homologacion_cudim.xlsx

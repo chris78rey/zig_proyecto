@@ -1,0 +1,456 @@
+<!doctype html>
+<html lang="es">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <meta name="theme-color" content="#102b36" />
+    <title>Validar homologación SGH – CUDIM</title>
+    <link rel="stylesheet" href="/css/items.css" />
+    <link rel="stylesheet" href="/css/homologacion.css" />
+  </head>
+  <body>
+    <main class="page-shell hom-shell">
+      <div class="page-toolbar"><a class="back-link" href="/items/compare">← Comparación de descripciones</a><button id="logout-button" class="logout-button" type="button">Cerrar sesión</button></div>
+      <section class="panel hom-panel">
+        <div class="hom-title">
+          <div>
+            <p class="eyebrow">VALIDACIÓN HUMANA · NO MODIFICA ORACLE</p>
+            <h1>Homologación SGH – CUDIM</h1>
+          </div>
+          <button id="export" class="hom-export" type="button" hidden title="Excel con la propuesta para SIS.ITEMS, los pendientes y la auditoría.">Descargar Excel final</button>
+        </div>
+        <p id="run-info" class="hom-run">Cargando…</p>
+        <div id="empty-state" class="hom-empty" hidden>
+          Todavía no hay un cruce publicado. El responsable lo publica desde la línea de comandos:<br>
+          <code>python3 scripts/homologar_cudim.py --items &lt;parquet&gt; --publicar &lt;usuario&gt;</code>
+        </div>
+        <div id="workspace" hidden>
+          <div class="hom-progress">
+            <progress id="progress" max="100" value="0"></progress>
+            <p id="progress-text"></p>
+          </div>
+          <div class="hom-bar">
+            <div id="tabs" class="hom-tabs" role="group" aria-label="Estado de los artículos"></div>
+            <form id="filters" class="hom-tools">
+              <input id="search" type="search" maxlength="100" placeholder="Buscar: descripción, código SGH o código CUDIM" aria-label="Buscar artículo" autocomplete="off">
+              <button type="submit">Buscar</button>
+            </form>
+          </div>
+          <p id="feedback" class="hom-feedback" role="alert" hidden></p>
+        </div>
+      </section>
+
+      <details id="help" class="hom-help" open>
+        <summary>¿Qué tengo que hacer aquí? <span>Léalo una vez; toma un minuto</span></summary>
+        <div class="hom-help-body">
+          <div>
+            <h2>De qué se trata</h2>
+            <p>Cada fila compara un producto <strong>como está escrito en el sistema del hospital</strong> con el producto <strong>del catálogo CUDIM</strong> que la computadora cree que es el mismo. Es solo una sugerencia hecha por parecido de nombres, y puede estar equivocada; cuando el parecido es menor que 90, tómela solo como una pista.</p>
+            <p>Usted conoce estos dispositivos e insumos: por eso <strong>la decisión de si son el mismo producto es suya</strong> y del personal técnico, no del área de Sistemas. Sistemas preparó la sugerencia y esta herramienta; la homologación final la define quien conoce el producto.</p>
+          </div>
+          <div>
+            <h2>Las tres respuestas</h2>
+            <ul class="hom-help-answers">
+              <li><span class="hom-help-button yes">✓ Sí, es el mismo</span> El producto del catálogo que se propone es el mismo que el del hospital.</li>
+              <li><span class="hom-help-button">No, es otro…</span> Es un producto del catálogo, pero no el que se propone. Se abren otras opciones parecidas y un buscador para elegir el correcto.</li>
+              <li><span class="hom-help-button">No está en el catálogo</span> Este producto del hospital no tiene equivalente en el catálogo CUDIM.</li>
+            </ul>
+          </div>
+          <div>
+            <h2>Puede trabajar con tranquilidad</h2>
+            <ul>
+              <li><strong>Nada cambia en el sistema del hospital.</strong> Aquí solo se registra su respuesta.</li>
+              <li><strong>Solo cuenta lo que una persona confirma.</strong> Ninguna sugerencia pasa al resultado final sin que alguien la valide.</li>
+              <li><strong>Todo se puede corregir.</strong> Si se equivoca, pulse «Reabrir» en la fila y responda de nuevo.</li>
+              <li><strong>Si no está seguro, no responda.</strong> La fila queda pendiente para usted o para un colega.</li>
+              <li>Cada respuesta se guarda al instante con su usuario y la fecha. No hay botón de guardar.</li>
+            </ul>
+          </div>
+        </div>
+      </details>
+
+      <section id="grid-section" hidden>
+        <div class="hom-grid-head">
+          <p id="count" class="hom-count" role="status"></p>
+          <p class="hom-keys" aria-label="Atajos de teclado">
+            Con el teclado: <kbd>↑</kbd><kbd>↓</kbd> moverse · <kbd>S</kbd> sí, es el mismo · <kbd>B</kbd> buscar otro · <kbd>N</kbd> no está en el catálogo · <kbd>R</kbd> reabrir · <kbd>Enter</kbd> ver opciones
+          </p>
+        </div>
+        <div class="hom-grid-wrap">
+          <table class="hom-grid">
+            <thead>
+              <tr>
+                <th scope="col" class="c-code">Código SGH</th>
+                <th scope="col" class="c-desc">Producto en el sistema del hospital</th>
+                <th scope="col" class="c-cudim">Sugerencia automática del catálogo CUDIM</th>
+                <th scope="col" class="c-score" title="Qué tan parecidos son los dos nombres, de 0 a 100. No es una garantía.">Parecido</th>
+                <th scope="col" class="c-note">En qué fijarse</th>
+                <th scope="col" class="c-decision">¿Es el mismo producto?</th>
+              </tr>
+            </thead>
+            <tbody id="rows"></tbody>
+          </table>
+        </div>
+        <nav id="pages" class="hom-pages" hidden>
+          <button id="previous" type="button">← Anterior</button><span id="page-label"></span><button id="next" type="button">Siguiente →</button>
+        </nav>
+      </section>
+    </main>
+    <script>
+      const nativeFetch = window.fetch.bind(window);
+      window.fetch = async (...args) => {
+        const response = await nativeFetch(...args);
+        if (response.status === 401) { location.replace("/login"); return new Promise(() => {}); }
+        return response;
+      };
+      const $ = selector => document.querySelector(selector);
+      const number = value => new Intl.NumberFormat("es-EC").format(value);
+      const day = value => (value || "").slice(0, 10).split("-").reverse().join("/");
+      const TABS = [
+        ["por_revisar", "Por revisar"], ["sin_coincidencia", "Sin coincidencia"], ["automaticos", "Casi seguros, sin validar"],
+        ["validados", "Validados"], ["todos", "Todos"],
+      ];
+      const METHODS = {
+        EXACTO: ["Exacto", "auto"], EXACTO_SINONIMO: ["Sinónimo", "auto"], SIMILITUD_ALTA: ["Similitud alta", "auto"],
+        SIMILITUD_REVISAR: ["Revisar", "review"], SIN_COINCIDENCIA: ["Sin coincidencia", "none"],
+      };
+      const rows = $("#rows");
+      const items = new Map();   // código SGH -> artículo
+      // Por debajo de este parecido la sugerencia es solo una pista: no se acepta con un solo gesto.
+      const LOW_SCORE = 90;
+      const isLow = item => item.candidatos.length > 0 && item.candidatos[0].puntaje < LOW_SCORE;
+      let state = "por_revisar", page = 1, pages = 1, search = "";
+
+      function el(tag, className, text) {
+        const node = document.createElement(tag);
+        if (className) node.className = className;
+        if (text !== undefined && text !== null) node.textContent = text;
+        return node;
+      }
+      function button(className, label, title, action) {
+        const node = el("button", className, label);
+        node.type = "button";
+        if (title) node.title = title;
+        node.addEventListener("click", event => { event.stopPropagation(); action(); });
+        return node;
+      }
+      function showFeedback(message) {
+        $("#feedback").textContent = message || "";
+        $("#feedback").hidden = !message;
+      }
+
+      async function loadSummary() {
+        const response = await fetch("/api/v1/homologacion/summary");
+        const body = await response.json();
+        if (!response.ok) throw new Error(body.error || "No se pudo leer la homologación.");
+        if (!body.run) {
+          $("#run-info").textContent = "";
+          $("#empty-state").hidden = false;
+          $("#workspace").hidden = true;
+          $("#grid-section").hidden = true;
+          return false;
+        }
+        const run = body.run, counts = body.counts;
+        $("#run-info").textContent = `Cruce del ${day(run.published_at)} · artículos de SIS.ITEMS al ${day(run.items_date)} · ` +
+          `${number(run.crossed)} artículos cruzados y ${number(run.excluded)} excluidos · ${number(run.catalog_total)} códigos CUDIM.`;
+        $("#empty-state").hidden = true;
+        $("#workspace").hidden = false;
+        $("#grid-section").hidden = false;
+        $("#export").hidden = !body.is_admin;
+        $("#progress").max = Math.max(1, counts.todos);
+        $("#progress").value = counts.validados;
+        $("#progress-text").textContent = `${number(counts.validados)} de ${number(counts.todos)} artículos validados por una persona · quedan ${number(counts.por_revisar)} por revisar.`;
+        $("#tabs").replaceChildren(...TABS.map(([key, label]) => {
+          const tab = el("button", "hom-tab");
+          tab.type = "button";
+          tab.setAttribute("aria-pressed", String(key === state));
+          tab.append(document.createTextNode(label), el("span", "", number(counts[key])));
+          tab.addEventListener("click", () => { state = key; page = 1; refresh(); });
+          return tab;
+        }));
+        return true;
+      }
+
+      // El motivo técnico del cruce, dicho para quien conoce el producto y no el algoritmo.
+      function plainReason(item) {
+        if (item.metodo === "EXACTO") return "Los dos nombres son iguales.";
+        if (item.metodo === "EXACTO_SINONIMO") return "El nombre del hospital es otro nombre con que el catálogo conoce este producto.";
+        if (item.metodo === "SIMILITUD_ALTA") return "Los nombres son casi iguales y las medidas coinciden.";
+        if (!item.candidatos.length) return "No se encontró ningún producto parecido en el catálogo.";
+        if (item.metodo === "SIN_COINCIDENCIA") return item.candidatos[0].puntaje >= 75
+          ? "Los nombres se parecen solo en parte: compare con cuidado o busque otro."
+          : "Los nombres se parecen poco: lo más probable es que no sea este.";
+        const parts = (item.motivo || "").replace(/^Revisar: /, "").replace(/\.$/, "").split("; ").map(part => {
+          let match;
+          if ((match = part.match(/^solo en el SGH: (.+)$/))) return `el hospital dice «${match[1]}» y el catálogo no`;
+          if ((match = part.match(/^solo en el CUDIM: (.+)$/))) return `el catálogo dice «${match[1]}» y el hospital no`;
+          if (part.startsWith("hay otro candidato")) return "hay otro producto del catálogo casi igual de parecido (vea «No, es otro…»)";
+          if (part.startsWith("a un lado le faltan medidas")) return "uno de los dos no indica todas las medidas";
+          if (part === "las medidas no coinciden") return "las medidas no son iguales";
+          if (part.startsWith("puntaje menor")) return "los nombres no son tan parecidos";
+          if (part.startsWith("un lado dice SIN/NO")) return "uno dice SIN o NO y el otro no";
+          if (part.startsWith("el mismo nombre está en")) return "el catálogo tiene varios códigos con este mismo nombre";
+          if (part.startsWith("coincide con un sinónimo")) return "es un nombre general que el catálogo usa para varios productos";
+          return part;
+        });
+        const text = parts.join("; ");
+        return text ? text.charAt(0).toUpperCase() + text.slice(1) + "." : "";
+      }
+
+      // --- Filas ------------------------------------------------------------
+      function rowFor(code) { return rows.querySelector(`tr.hom-row[data-code="${CSS.escape(code)}"]`); }
+      function detailFor(row) { return row.nextElementSibling && row.nextElementSibling.classList.contains("hom-detail") ? row.nextElementSibling : null; }
+      function closeDetail(row) { const detail = detailFor(row); if (detail) detail.remove(); row.classList.remove("open"); }
+
+      function renderRow(item) {
+        const row = el("tr", "hom-row");
+        row.tabIndex = 0;
+        row.dataset.code = item.codigo_sgh;
+        const [methodLabel, methodClass] = METHODS[item.metodo] || [item.metodo, ""];
+        const proposal = item.candidatos[0];
+        if (item.decision) row.classList.add(item.decision.decision === "SIN_CUDIM" ? "without" : "validated");
+
+        const code = el("td", "c-code");
+        code.append(el("span", "hom-code", item.codigo_sgh), el("span", `hom-badge ${methodClass}`, methodLabel));
+        const description = el("td", "c-desc");
+        description.append(el("strong", "", item.descripcion || "(sin descripción)"));
+        if (item.unidad) description.append(el("small", "", `Unidad ${item.unidad}`));
+        const cudim = el("td", "c-cudim");
+        if (proposal) cudim.append(el("span", "hom-code", proposal.cudim), el("span", "hom-name", proposal.nombre));
+        else cudim.append(el("span", "hom-muted", "No se encontró ninguno parecido"));
+        const score = el("td", "c-score");
+        if (proposal) {
+          const level = proposal.puntaje >= 94 ? "high" : proposal.puntaje >= LOW_SCORE ? "mid" : "low";
+          score.append(el("span", `hom-score ${level}`, String(proposal.puntaje)));
+          if (item.medidas && item.medidas !== "IGUALES") score.append(el("small", "", item.medidas === "DISTINTAS" ? "Medidas distintas" : "Faltan medidas"));
+        }
+        const note = el("td", "c-note", plainReason(item));
+        if (isLow(item) && !item.decision) note.prepend(el("span", "hom-low", "Parecido bajo: verifique con cuidado"));
+        note.title = item.motivo || "";
+
+        const decision = el("td", "c-decision");
+        if (item.decision) {
+          const done = item.decision;
+          const summary = el("div", "hom-done");
+          summary.append(el("strong", "", done.decision === "SIN_CUDIM" ? "No está en el catálogo" : `✓ Es ${done.cudim}`));
+          if (done.decision === "OTRO") summary.append(el("span", "hom-name", done.nombre || "Código fuera del catálogo actual"));
+          summary.append(el("small", "", `${done.by} · ${day(done.at)}${done.nota ? " · " + done.nota : ""}`));
+          decision.append(summary);
+          if (item.can_change) decision.append(button("ghost", "Reabrir", "Borrar esta respuesta para responder de nuevo (tecla R)", () => decide(item, "REABRIR")));
+        } else {
+          const actions = el("div", "hom-actions");
+          if (proposal) actions.append(button(isLow(item) ? "ghost" : "", "✓ Sí, es el mismo", "El producto del catálogo que se propone es el mismo que el del hospital (tecla S)", () => decide(item, "ACEPTAR")));
+          actions.append(
+            button("ghost", proposal ? "No, es otro…" : "Buscar en el catálogo…", "Ver otras opciones parecidas o buscar el producto correcto en el catálogo (tecla B)", () => openDetail(row, item, true)),
+            button("ghost", "No está en el catálogo", "Este producto del hospital no tiene equivalente en el catálogo CUDIM (tecla N)", () => decide(item, "SIN_CUDIM")));
+          decision.append(actions);
+        }
+        decision.append(el("p", "hom-row-error"));
+        row.append(code, description, cudim, score, note, decision);
+        row.addEventListener("click", event => {
+          if (event.target.closest("button")) return;
+          detailFor(row) ? closeDetail(row) : openDetail(row, item, false);
+        });
+        return row;
+      }
+
+      function candidateLine(item, candidate, index) {
+        const line = el("li", "hom-candidate");
+        const text = el("div", "hom-candidate-text");
+        text.append(el("strong", "", candidate.nombre),
+          el("span", "", `${candidate.cudim} · parecido ${candidate.puntaje} de 100${index === 0 ? " · es la propuesta" : ""}`));
+        line.append(el("kbd", "", index === 0 ? "S" : String(index + 1)), text,
+          button(index === 0 ? "" : "ghost", index === 0 ? "Sí, es el mismo" : "Es este", "", () => decide(item, index === 0 ? "ACEPTAR" : "OTRO", candidate.cudim)));
+        return line;
+      }
+
+      function openDetail(row, item, focusSearch) {
+        let detail = detailFor(row);
+        if (!detail) {
+          rows.querySelectorAll("tr.hom-row.open").forEach(closeDetail);
+          detail = el("tr", "hom-detail");
+          const cell = el("td");
+          cell.colSpan = 6;
+          const key = item.clave;
+          cell.append(el("p", "hom-meta", `TIPO ${key.TIPO} · SBS_SCC_CODIGO ${key.SBS_SCC_CODIGO} · SBS_CODIGO ${key.SBS_CODIGO} · CODIGO ${key.CODIGO}`));
+          cell.append(el("p", "hom-reason", plainReason(item)));
+          if (!item.decision) {
+            const columns = el("div", "hom-detail-columns");
+            const left = el("div");
+            left.append(el("h3", "", "Opciones parecidas que encontró la computadora"));
+            if (item.candidatos.length) {
+              const list = el("ul", "hom-candidates");
+              list.append(...item.candidatos.map((candidate, index) => candidateLine(item, candidate, index)));
+              left.append(list);
+            } else left.append(el("p", "hom-muted", "No se encontró ningún producto parecido."));
+            const right = el("div");
+            right.append(el("h3", "", "O busque el producto correcto en el catálogo CUDIM"));
+            const input = el("input", "hom-search-input");
+            input.type = "search";
+            input.maxLength = 100;
+            input.placeholder = "Escriba parte del nombre o el código (mínimo 3 letras)";
+            const hint = el("p", "hom-muted");
+            const results = el("ul", "hom-candidates");
+            let timer = null, sequence = 0;
+            input.addEventListener("input", () => {
+              clearTimeout(timer);
+              timer = setTimeout(async () => {
+                const current = ++sequence, query = input.value.trim();
+                if (query.length < 3) { results.replaceChildren(); hint.textContent = ""; return; }
+                try {
+                  const response = await fetch(`/api/v1/homologacion/cudim?q=${encodeURIComponent(query)}`);
+                  const body = await response.json();
+                  if (current !== sequence) return;
+                  if (!response.ok) throw new Error(body.error || "No se pudo buscar.");
+                  hint.textContent = !body.results.length ? "Ningún código CUDIM contiene todas esas palabras."
+                    : body.results.length >= 20 ? "Se muestran los 20 primeros; añade palabras para afinar." : "";
+                  results.replaceChildren(...body.results.map(result => {
+                    const line = el("li", "hom-candidate");
+                    const text = el("div", "hom-candidate-text");
+                    text.append(el("strong", "", result.nombre),
+                      el("span", "", `${result.cudim}${result.unidad ? " · " + result.unidad : ""}${result.usado_he1 === "SI" ? " · usado en el hospital" : ""}`));
+                    line.append(text, button("ghost", "Elegir", "", () => decide(item, "OTRO", result.cudim)));
+                    return line;
+                  }));
+                } catch (problem) { hint.textContent = problem.message; }
+              }, 250);
+            });
+            right.append(input, hint, results);
+            const noteInput = el("input", "hom-note");
+            noteInput.maxLength = 300;
+            noteInput.placeholder = "Comentario (opcional): se guarda junto a su respuesta";
+            noteInput.setAttribute("aria-label", "Nota de la validación");
+            columns.append(left, right);
+            cell.append(columns, noteInput);
+          }
+          detail.append(cell);
+          row.after(detail);
+          row.classList.add("open");
+        }
+        if (focusSearch) { const input = detail.querySelector(".hom-search-input"); if (input) input.focus(); }
+      }
+
+      async function decide(item, decision, cudim) {
+        const row = rowFor(item.codigo_sgh);
+        if (!row || row.classList.contains("busy")) return;
+        const detail = detailFor(row);
+        const note = detail ? detail.querySelector(".hom-note") : null;
+        const error = row.querySelector(".hom-row-error");
+        error.textContent = "";
+        row.classList.add("busy");
+        try {
+          const response = await fetch("/api/v1/homologacion/decisions", {
+            method: "POST", headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ codigo_sgh: item.codigo_sgh, decision, cudim: cudim || null, nota: note ? note.value : "" }),
+          });
+          const body = await response.json();
+          if (!response.ok) throw new Error(body.error || "No se pudo guardar la validación.");
+          items.set(body.item.codigo_sgh, body.item);
+          const next = nextRow(row, 1);
+          if (detail) detail.remove();
+          const fresh = renderRow(body.item);
+          row.replaceWith(fresh);
+          // Tras validar se pasa al siguiente; al reabrir, el foco se queda en la fila.
+          (decision === "REABRIR" || !next ? fresh : next).focus();
+          loadSummary().catch(() => {});
+        } catch (problem) {
+          error.textContent = problem.message;
+          row.classList.remove("busy");
+        }
+      }
+
+      function nextRow(row, step) {
+        let node = row;
+        do { node = step > 0 ? node.nextElementSibling : node.previousElementSibling; } while (node && !node.classList.contains("hom-row"));
+        return node;
+      }
+
+      rows.addEventListener("keydown", event => {
+        const typing = event.target.matches("input");
+        const row = event.target.closest("tr.hom-row") || (event.target.closest("tr.hom-detail") || {}).previousElementSibling;
+        if (!row) return;
+        if (event.key === "Escape") { closeDetail(row); row.focus(); return; }
+        if (typing || event.target.matches("button") || event.ctrlKey || event.metaKey || event.altKey) return;
+        const item = items.get(row.dataset.code);
+        const key = event.key.length === 1 ? event.key.toLowerCase() : event.key;
+        const pending = item && !item.decision;
+        let handled = true;
+        if (key === "ArrowDown" || key === "ArrowUp") { const target = nextRow(row, key === "ArrowDown" ? 1 : -1); if (target) target.focus(); }
+        else if (key === "Enter" || key === " ") detailFor(row) ? closeDetail(row) : openDetail(row, item, false);
+        else if (key === "s" && pending && item.candidatos[0]) {
+          // Con parecido bajo la primera S solo abre las opciones; la segunda acepta.
+          if (isLow(item) && !detailFor(row)) openDetail(row, item, false); else decide(item, "ACEPTAR");
+        }
+        else if ((key === "2" || key === "3") && pending && item.candidatos[Number(key) - 1]) decide(item, "OTRO", item.candidatos[Number(key) - 1].cudim);
+        else if (key === "n" && pending) decide(item, "SIN_CUDIM");
+        else if (key === "b" && pending) openDetail(row, item, true);
+        else if (key === "r" && item && item.decision && item.can_change) decide(item, "REABRIR");
+        else handled = false;
+        if (handled) event.preventDefault();
+      });
+
+      async function loadItems() {
+        const response = await fetch(`/api/v1/homologacion/items?estado=${state}&page=${page}&q=${encodeURIComponent(search)}`);
+        const body = await response.json();
+        if (!response.ok) throw new Error(body.error || "No se pudieron leer los artículos.");
+        page = body.page; pages = body.pages;
+        items.clear();
+        body.items.forEach(item => items.set(item.codigo_sgh, item));
+        $("#count").textContent = body.total
+          ? `${number(body.total)} artículos${search ? ` con «${search}»` : ""}, del más parecido al menos parecido.`
+          : `No hay artículos en esta vista${search ? ` con «${search}»` : ""}.`;
+        rows.replaceChildren(...body.items.map(renderRow));
+        $("#pages").hidden = pages <= 1;
+        $("#page-label").textContent = `Página ${page} de ${pages}`;
+        $("#previous").disabled = page <= 1;
+        $("#next").disabled = page >= pages;
+      }
+
+      async function refresh(focusFirst) {
+        try {
+          showFeedback("");
+          if (await loadSummary()) {
+            await loadItems();
+            if (focusFirst && rows.firstElementChild) rows.firstElementChild.focus();
+          }
+        } catch (problem) { showFeedback(problem.message); }
+      }
+
+      $("#filters").addEventListener("submit", event => { event.preventDefault(); search = $("#search").value.trim(); page = 1; refresh(); });
+      $("#search").addEventListener("search", () => { if (!$("#search").value && search) { search = ""; page = 1; refresh(); } });
+      $("#previous").addEventListener("click", () => { page -= 1; refresh(true); });
+      $("#next").addEventListener("click", () => { page += 1; refresh(true); });
+      $("#export").addEventListener("click", async () => {
+        const control = $("#export"), label = control.textContent;
+        control.disabled = true;
+        control.textContent = "Preparando Excel…";
+        try {
+          const response = await fetch("/api/v1/homologacion/export");
+          if (!response.ok) throw new Error((await response.json()).error || "No se pudo generar el Excel.");
+          const url = URL.createObjectURL(await response.blob());
+          const link = document.createElement("a");
+          link.href = url;
+          link.download = `HOMOLOGACION_CUDIM_VALIDADA_${new Date().toISOString().slice(0, 10)}.xlsx`;
+          document.body.append(link);
+          link.click();
+          link.remove();
+          setTimeout(() => URL.revokeObjectURL(url), 10000);
+        } catch (problem) { showFeedback(problem.message); } finally {
+          control.textContent = label;
+          control.disabled = false;
+        }
+      });
+      $("#logout-button").addEventListener("click", async () => {
+        const response = await fetch("/api/v1/logout", { method: "POST" });
+        if (response.ok) location.replace("/login"); else showFeedback("No se pudo cerrar la sesión.");
+      });
+      // La ayuda se muestra abierta la primera vez y recuerda si la persona la cerró.
+      const help = $("#help");
+      try {
+        if (localStorage.getItem("hom-help") === "closed") help.open = false;
+        help.addEventListener("toggle", () => localStorage.setItem("hom-help", help.open ? "open" : "closed"));
+      } catch (problem) { /* sin almacenamiento local la ayuda queda abierta */ }
+      refresh();
+    </script>
+  </body>
+</html>
