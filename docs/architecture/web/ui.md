@@ -170,7 +170,9 @@ el tipo; si la foto es anterior a este cambio, pide volver a consultarla. Tiene
 una hoja de resumen y cinco hojas, y un artículo puede aparecer en varias:
 sin transacciones y con valor cero (precio de venta o costo promedio en 0 o
 vacío), solo sin transacciones, solo valor cero, sin movimiento reciente (la
-última transacción tiene más de 2 años, `STALE_MOVEMENT_DAYS`) e inconsistentes
+última transacción es anterior al mismo corte de actividad de la comparación:
+el 1 de enero de hace tres años, contado desde la fecha de la foto; lo que se
+movió después está en uso y no se sugiere bloquear) e inconsistentes
 (sin transacciones pero con stock). Cada fila trae la fecha de creación, las
 transacciones, si el artículo está en un grupo de similares y su situación en la
 revisión, y una sugerencia; por ejemplo, el maestro elegido nunca se sugiere
