@@ -44,12 +44,11 @@ LOGIN_WINDOW_SECONDS = 15 * 60
 LOGIN_MAX_FAILURES_PER_USER = 5
 LOGIN_MAX_FAILURES_PER_IP = 20
 MAX_OUTPUT = 8192
-# Un artículo con transacciones pero sin movimientos en este plazo se considera
-# "sin movimiento reciente" en el reporte de candidatos a bloqueo.
-STALE_MOVEMENT_DAYS = 730
 # Solo se comparan los artículos con algún movimiento desde el 1 de enero de
 # hace ACTIVITY_YEARS años (en 2026, desde el 1/1/2023). Los demás no entran en
-# la comparación y quedan en el listado de artículos inactivos.
+# la comparación y quedan en el listado de artículos inactivos. El mismo corte
+# marca "sin movimiento reciente" en el reporte de candidatos a bloqueo: lo que
+# se movió después del corte está en uso y no se sugiere bloquear.
 ACTIVITY_YEARS = 3
 EXCLUSION_REASONS = {"never": "Sin movimientos", "stale": "Sin movimientos desde antes del corte"}
 TRANSACTION_QUERY_TIMEOUT_MS = 5 * 60 * 1000
@@ -678,7 +677,7 @@ BLOCKING_SHEETS = (
     ("Ambas condiciones", "Sin transacciones y con precio o costo en 0: los candidatos más claros a bloqueo.", "both"),
     ("Sin transacciones", "Artículos sin ninguna transacción registrada.", "no_trn"),
     ("Valor cero", "Precio de venta o costo promedio en 0 (o vacío). Puede ser legítimo: revisar antes de bloquear.", "zero"),
-    ("Sin movimiento reciente", "Tienen transacciones, pero la última es de hace más de {years} años.", "stale"),
+    ("Sin movimiento reciente", "Tienen transacciones, pero la última es anterior al {cutoff} (corte de actividad).", "stale"),
     ("Inconsistentes", "Sin transacciones pero con stock: hay un error de datos que investigar antes de bloquear.", "inconsistent"),
 )
 BLOCKING_HEADERS = [*ITEM_PRIMARY_KEY_FIELDS, "DESCRIPCION", "SECCION", "SUBSECCION", "UNIDAD", "ESTADO", "STOCK1", "STOCK2",
@@ -934,7 +933,7 @@ def inactive_items_workbook(run_id, credentials, generated_by):
 def blocking_report_workbook(run_id, credentials):
     """Excel de artículos del TIPO candidatos a bloqueo. Lee SIS.ITEMS en el
     momento y usa la foto de transacciones guardada; no modifica Oracle."""
-    from datetime import date, datetime, timedelta
+    from datetime import date, datetime
     from openpyxl import Workbook
     from openpyxl.styles import Alignment, Font, PatternFill
 
@@ -961,7 +960,7 @@ def blocking_report_workbook(run_id, credentials):
     review = item_review_status(run_id, run)
     names = load_section_names(credentials)
     reference = datetime.strptime(checked_at[:10], "%Y-%m-%d").date()
-    stale_limit = reference - timedelta(days=STALE_MOVEMENT_DAYS)
+    stale_limit = activity_cutoff(reference)
     rows_by_sheet = {key: [] for _title, _note, key in BLOCKING_SHEETS}
     for item in items:
         key = item_pk_tuple(item)
@@ -990,7 +989,7 @@ def blocking_report_workbook(run_id, credentials):
     summary = workbook.active
     summary.title = "Resumen"
     title_fill, header_fill = PatternFill("solid", fgColor="176B55"), PatternFill("solid", fgColor="1F4E78")
-    years = STALE_MOVEMENT_DAYS // 365
+    cutoff_text = stale_limit.strftime("%d/%m/%Y")
     summary.append([f"CANDIDATOS A BLOQUEO · SIS.ITEMS TIPO {tipo}"])
     summary["A1"].font = Font(bold=True, size=15, color="FFFFFF"); summary["A1"].fill = title_fill
     summary.merge_cells("A1:C1")
@@ -1001,14 +1000,14 @@ def blocking_report_workbook(run_id, credentials):
     for cell in summary[5]:
         cell.font = Font(bold=True, color="FFFFFF"); cell.fill = header_fill
     for title, note, key in BLOCKING_SHEETS:
-        summary.append([title, len(rows_by_sheet[key]), note.format(years=years)])
+        summary.append([title, len(rows_by_sheet[key]), note.format(cutoff=cutoff_text)])
     for column, width in {"A": 26, "B": 12, "C": 100}.items():
         summary.column_dimensions[column].width = width
     text_headers = {*ITEM_PRIMARY_KEY_FIELDS, "DESCRIPCION", "UNIDAD", "ESTADO", "ID_GRUPO"}
     widths = {"DESCRIPCION": 46, "SECCION": 34, "SUBSECCION": 34, "SITUACION_EN_REVISION": 30, "SUGERENCIA": 46, "ID_GRUPO": 26}
     for title, note, key in BLOCKING_SHEETS:
         sheet = workbook.create_sheet(title)
-        sheet.append([note.format(years=years)])
+        sheet.append([note.format(cutoff=cutoff_text)])
         sheet["A1"].font = Font(italic=True, color="365854")
         sheet.append(BLOCKING_HEADERS)
         for cell in sheet[2]:
