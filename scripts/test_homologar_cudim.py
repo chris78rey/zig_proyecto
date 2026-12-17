@@ -122,6 +122,14 @@ class ReportTest(unittest.TestCase):
         ])
         return path
 
+    def test_donation_items_are_excluded_once(self):
+        items = [item("01", "01", "1", "JERINGA 10 CC DONACION"), item("01", "01", "2", "POVIDONA SOLUCION AL 10%"),
+                 item("01", "01", "3", "(DONACION) CATETER NO. 18")]
+        listed = [{"codigo_sgh": "I001-001-003", "descripcion": "ya listado", "fuente": "hoja", "accion_sugerida": None}]
+        excluded = hc.add_donation_exclusions(items, listed)
+        self.assertEqual([record["codigo_sgh"] for record in excluded], ["I001-001-003", "I001-001-001"])
+        self.assertEqual(excluded[1]["fuente"], hc.DONATION_SOURCE)
+
     def test_report_balances_both_sides(self):
         items = [item("01", "01", "1", "TUBO ENDOTRAQUEAL I.D. 2,5 MM, CON BALON"), item("01", "01", "2", "TROCAR TORAXICO 15 MM"),
                  item("01", "01", "3", "JERINGA 20ML,CON AGUJA"), item("01", "01", "4", "LAPIZ DERMOGRAFICO GRASO"),

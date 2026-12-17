@@ -38,8 +38,10 @@ comparar descripciones de `SIS.ITEMS`, y solo responde estas rutas:
   `GET /api/v1/items/compare/{id}/blocking-report` (solo el administrador;
   `blocking-report` responde `409` si falta la foto de transacciones del tipo e
   `inactive-items` si la comparación es anterior al filtro de inactivos).
-  `GET /api/v1/items/compare/{id}` incluye `activity_cutoff`, `compared_count` y
-  `excluded_count`, y el estado intermedio `transactions` mientras se consulta
+  `inactive-items` descarga los artículos fuera de la comparación: inactivos y
+  de donación. `GET /api/v1/items/compare/{id}` incluye `activity_cutoff`,
+  `compared_count`, `excluded_count` y `donation_count` (parte de
+  `excluded_count`; `null` en comparaciones anteriores a la regla de donación), y el estado intermedio `transactions` mientras se consulta
   `SIS.TRANSACCIONES` antes de comparar.
 - `POST /api/v1/items/compare/{id}/transactions` (solo la cuenta responsable):
   cuenta en `SIS.TRANSACCIONES` los movimientos de cada artículo de la comparación

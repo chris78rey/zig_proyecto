@@ -26,6 +26,7 @@ import oracledb
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from export_protocol import EXPORT_RE, PROGRESS_RE, VERIFY_RE  # noqa: E402
 import homologacion_web  # noqa: E402  (validación SGH – CUDIM; no usa Oracle)
+from item_rules import DONATION_RULE, is_donation  # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[1]
 WEB = ROOT / "web"
@@ -50,7 +51,10 @@ MAX_OUTPUT = 8192
 # marca "sin movimiento reciente" en el reporte de candidatos a bloqueo: lo que
 # se movió después del corte está en uso y no se sugiere bloquear.
 ACTIVITY_YEARS = 3
-EXCLUSION_REASONS = {"never": "Sin movimientos", "stale": "Sin movimientos desde antes del corte"}
+# Los artículos de donación (item_rules.is_donation) tampoco se comparan, tengan o
+# no movimientos: se separan antes de mirar la actividad.
+EXCLUSION_REASONS = {"never": "Sin movimientos", "stale": "Sin movimientos desde antes del corte",
+                     "donation": "Artículo de donación"}
 TRANSACTION_QUERY_TIMEOUT_MS = 5 * 60 * 1000
 IDENTIFIER = re.compile(r"^[A-Za-z][A-Za-z0-9_$#]{0,29}$")
 
@@ -200,7 +204,7 @@ def init_review_db():
         for column in ("transactions_checked_at", "transactions_checked_by", "transactions_scope", "activity_cutoff"):
             if column not in run_columns:
                 db.execute(f"ALTER TABLE comparison_runs ADD COLUMN {column} TEXT")
-        for column in ("compared_count", "excluded_count"):
+        for column in ("compared_count", "excluded_count", "donation_count"):
             if column not in run_columns:
                 db.execute(f"ALTER TABLE comparison_runs ADD COLUMN {column} INTEGER")
         # Artículos que no entraron en la comparación por inactividad, con los
@@ -579,13 +583,16 @@ def activity_cutoff(today=None):
 
 
 def split_inactive_items(records, counts, cutoff):
-    """Separa los artículos con movimientos desde el corte de los que no tienen
-    ninguno o cuyo último movimiento es anterior. counts: {clave: (total, "AAAA-MM-DD")}."""
+    """Separa los artículos que se comparan de los que quedan fuera: los de
+    donación, y los que no tienen movimientos o cuyo último movimiento es
+    anterior al corte. counts: {clave: (total, "AAAA-MM-DD")}."""
     cutoff_text = cutoff.isoformat()
     active, inactive = [], []
     for record in records:
         total, last = counts.get(item_pk_tuple(record), (0, None))
-        if last and last >= cutoff_text:
+        if is_donation(record.get("DESCRIPCION")):
+            inactive.append((record, "donation", total, last))
+        elif last and last >= cutoff_text:
             active.append(record)
         else:
             inactive.append((record, "never" if total == 0 else "stale", total, last))
@@ -599,8 +606,12 @@ def store_excluded_items(run_id, inactive, cutoff, compared_count):
             "INSERT INTO comparison_excluded_items (run_id,item_key,item,reason,trn_count,last_date) VALUES (?,?,?,?,?,?)",
             [(run_id, json.dumps(item_pk_tuple(record), ensure_ascii=False), json.dumps(record, ensure_ascii=False, default=str),
               reason, total, last) for record, reason, total, last in inactive])
-        db.execute("UPDATE comparison_runs SET activity_cutoff=?,compared_count=?,excluded_count=? WHERE id=?",
-                   (cutoff.isoformat(), compared_count, len(inactive), run_id))
+        db.execute("UPDATE comparison_runs SET activity_cutoff=?,compared_count=?,excluded_count=?,donation_count=? WHERE id=?",
+                   (cutoff.isoformat(), compared_count, len(inactive), donation_count(inactive), run_id))
+
+
+def donation_count(inactive):
+    return sum(1 for _record, reason, _total, _last in inactive if reason == "donation")
 
 
 def query_item_transactions(tipo, credentials):
@@ -861,7 +872,7 @@ INACTIVE_HEADERS = [*ITEM_PRIMARY_KEY_FIELDS, "DESCRIPCION", "SECCION", "SUBSECC
 
 
 def inactive_items_workbook(run_id, credentials, generated_by):
-    """Excel de los artículos que no entraron en la comparación por inactividad.
+    """Excel de los artículos que no entraron en la comparación: inactivos y de donación.
     Devuelve (contenido, problema). Usa la foto guardada al crear la comparación."""
     from datetime import date
     from openpyxl import Workbook
@@ -876,7 +887,7 @@ def inactive_items_workbook(run_id, credentials, generated_by):
                               (run_id,)).fetchall()
     names = load_section_names(credentials)
     cutoff = date.fromisoformat(run["activity_cutoff"])
-    rows = {"never": [], "stale": []}
+    rows = {"never": [], "stale": [], "donation": []}
     for item_json, reason, total, last in excluded:
         item = json.loads(item_json)
         try:
@@ -886,7 +897,7 @@ def inactive_items_workbook(run_id, credentials, generated_by):
         rows.setdefault(reason, []).append([
             *(item.get(field) for field in ITEM_PRIMARY_KEY_FIELDS), item.get("DESCRIPCION"), *section_label(item, names),
             item.get("UNIDAD"), item.get("ESTADO"), as_number(item.get("STOCK1")), as_number(item.get("STOCK2")),
-            "Tiene stock: revisar el saldo antes de bloquear" if stock > 0 else "",
+            "Tiene stock: revisar el saldo antes de bloquear" if stock > 0 and reason != "donation" else "",
             as_number(item.get("PRECIO_DE_VENTA")), as_number(item.get("COSTO_PROMEDIO")), total,
             date.fromisoformat(last) if last else None, EXCLUSION_REASONS.get(reason, reason),
         ])
@@ -898,8 +909,10 @@ def inactive_items_workbook(run_id, credentials, generated_by):
     workbook = Workbook()
     summary = workbook.active
     summary.title = "Resumen"
-    write_report_sheet(summary, f"ARTÍCULOS INACTIVOS · SIS.ITEMS TIPO {run['tipo']}",
-                       f"Artículos que no entraron en la comparación: sin movimientos desde el {cutoff_text}. Reporte de consulta: no modifica nada.",
+    # Las comparaciones anteriores a la regla de donación no tienen donation_count.
+    donations_applied = run.get("donation_count") is not None
+    write_report_sheet(summary, f"ARTÍCULOS FUERA DE LA COMPARACIÓN · SIS.ITEMS TIPO {run['tipo']}",
+                       f"Artículos que no entraron en la comparación: de donación, o sin movimientos desde el {cutoff_text}. Reporte de consulta: no modifica nada.",
                        ["DATO", "VALOR"], [
                            ["Comparación", run_id],
                            ["Generado el", time.strftime("%Y-%m-%d %H:%M:%S")],
@@ -909,9 +922,10 @@ def inactive_items_workbook(run_id, credentials, generated_by):
                            ["Artículos del tipo", run.get("rows_processed") or 0],
                            ["Artículos comparados (activos)", run.get("compared_count") or 0],
                            ["Artículos fuera de la comparación", len(excluded)],
+                           ["  · de donación", len(rows["donation"]) if donations_applied else "Regla no aplicada (comparación anterior)"],
                            ["  · sin movimientos", len(rows["never"])],
                            [f"  · sin movimientos desde el {cutoff_text}", len(rows["stale"])],
-                           ["  · de ellos, con stock", with_stock],
+                           ["  · inactivos con stock", with_stock],
                        ], widths={"DATO": 48, "VALOR": 46})
     widths = {"DESCRIPCION": 46, "SECCION": 34, "SUBSECCION": 34, "AVISO_STOCK": 40, "MOTIVO": 30}
     text_headers = {*ITEM_PRIMARY_KEY_FIELDS, "UNIDAD", "ESTADO"}
@@ -921,6 +935,10 @@ def inactive_items_workbook(run_id, credentials, generated_by):
     write_report_sheet(workbook.create_sheet(f"Inactivos antes de {cutoff.year}"), f"ARTÍCULOS SIN MOVIMIENTOS DESDE EL {cutoff_text}",
                        f"Tuvieron movimientos, pero el último es anterior al {cutoff_text}.",
                        INACTIVE_HEADERS, rows["stale"], text_headers=text_headers, widths=widths)
+    if donations_applied:
+        write_report_sheet(workbook.create_sheet("Donaciones"), "ARTÍCULOS DE DONACIÓN",
+                           f"{DONATION_RULE}. No se comparan, tengan o no movimientos.",
+                           INACTIVE_HEADERS, rows["donation"], text_headers=text_headers, widths=widths)
     for sheet in workbook.worksheets[1:]:
         for (cell,) in sheet.iter_rows(min_row=4, min_col=INACTIVE_HEADERS.index("ULTIMA_TRANSACCION") + 1,
                                       max_col=INACTIVE_HEADERS.index("ULTIMA_TRANSACCION") + 1):
@@ -962,7 +980,13 @@ def blocking_report_workbook(run_id, credentials):
     reference = datetime.strptime(checked_at[:10], "%Y-%m-%d").date()
     stale_limit = activity_cutoff(reference)
     rows_by_sheet = {key: [] for _title, _note, key in BLOCKING_SHEETS}
+    donations = 0
     for item in items:
+        # Los artículos de donación tienen su propio listado y no se proponen
+        # para bloqueo desde este reporte.
+        if is_donation(item.get("DESCRIPCION")):
+            donations += 1
+            continue
         key = item_pk_tuple(item)
         movement = counts.get(key, {"count": 0, "last": None})
         no_trn = movement["count"] == 0
@@ -995,9 +1019,10 @@ def blocking_report_workbook(run_id, credentials):
     summary.merge_cells("A1:C1")
     summary.append(["Reporte de apoyo: no ejecuta cambios en Oracle. Un artículo puede aparecer en varias hojas."])
     summary.append([f"Artículos del tipo leídos de SIS.ITEMS: {len(items)} · transacciones consultadas el {checked_at[:10]} por {checked_by}"])
+    summary.append([f"No se evalúan {donations} artículos de donación ({DONATION_RULE}): se listan en «Descargar artículos fuera de la comparación»."])
     summary.append([])
     summary.append(["HOJA", "ARTICULOS", "CRITERIO"])
-    for cell in summary[5]:
+    for cell in summary[6]:
         cell.font = Font(bold=True, color="FFFFFF"); cell.fill = header_fill
     for title, note, key in BLOCKING_SHEETS:
         summary.append([title, len(rows_by_sheet[key]), note.format(cutoff=cutoff_text)])
@@ -1607,7 +1632,8 @@ def run_items_compare(job_id, tipo, threshold, expected_rows, output_dir, creden
         store_excluded_items(job_id, inactive, cutoff, len(active))
         with items_jobs_lock:
             items_compare_jobs[job_id].update({"state": "comparing", "activity_cutoff": cutoff.isoformat(),
-                                               "compared_count": len(active), "excluded_count": len(inactive)})
+                                               "compared_count": len(active), "excluded_count": len(inactive),
+                                               "donation_count": donation_count(inactive)})
         update_comparison_run(job_id, "comparing")
         pairs, candidate_count = compare_item_records(active, threshold)
         persist_comparison_results(job_id, pairs, len(records), candidate_count)
@@ -1887,7 +1913,7 @@ class Handler(BaseHTTPRequestHandler):
         inactive_match = re.fullmatch(r"/api/v1/items/compare/([0-9a-f]{32})/inactive-items", path)
         if inactive_match:
             if request_context.username.casefold() != COMPARISON_RUNNER_USER:
-                self.send_json(403, {"error": "Solo la cuenta responsable puede descargar el listado de artículos inactivos."})
+                self.send_json(403, {"error": "Solo la cuenta responsable puede descargar el listado de artículos fuera de la comparación."})
                 return
             contents, problem = inactive_items_workbook(inactive_match.group(1), request_context.credentials, request_context.username)
             if contents is None:
@@ -1895,7 +1921,7 @@ class Handler(BaseHTTPRequestHandler):
                 return
             self.send_response(200)
             self.send_header("Content-Type", "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")
-            self.send_header("Content-Disposition", f"attachment; filename=SIS_ITEMS_ARTICULOS_INACTIVOS_{inactive_match.group(1)}.xlsx")
+            self.send_header("Content-Disposition", f"attachment; filename=SIS_ITEMS_FUERA_DE_COMPARACION_{inactive_match.group(1)}.xlsx")
             self.send_header("Content-Length", str(len(contents)))
             self.send_header("Cache-Control", "no-store")
             self.send_header("X-Content-Type-Options", "nosniff")
