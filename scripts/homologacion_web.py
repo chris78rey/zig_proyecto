@@ -28,6 +28,13 @@ DECISION_OTHER = "OTRO"          # otro CUDIM, elegido por la persona
 DECISION_NONE = "SIN_CUDIM"      # el artículo no tiene CUDIM
 DECISION_REOPEN = "REABRIR"      # borra la validación
 DECISIONS = (DECISION_ACCEPT, DECISION_OTHER, DECISION_NONE)
+# Un artículo puede tener varios CUDIM: el de la respuesta y otros agregados.
+# Si tiene varios, uno puede marcarse como principal; no es obligatorio.
+ACTION_ADD = "AGREGAR"           # agrega otro CUDIM a un artículo ya respondido
+ACTION_REMOVE = "QUITAR"         # quita un CUDIM agregado
+ACTION_PRINCIPAL = "PRINCIPAL"   # marca cuál de sus CUDIM es el principal
+ACTION_NO_PRINCIPAL = "SIN_PRINCIPAL"
+CUDIM_ACTIONS = (ACTION_ADD, ACTION_REMOVE, ACTION_PRINCIPAL, ACTION_NO_PRINCIPAL)
 METHOD_MANUAL = "REVISION_MANUAL"
 RESPONSIBILITY_NOTE = ("Las coincidencias fueron sugeridas automáticamente por similitud de nombres y validadas por el personal "
                        "técnico indicado en cada fila. La propuesta solo incluye artículos validados por una persona.")
@@ -54,6 +61,9 @@ CREATE TABLE IF NOT EXISTS hom_catalog (
 CREATE TABLE IF NOT EXISTS hom_decisions (
     codigo_sgh TEXT PRIMARY KEY, decision TEXT NOT NULL, cudim TEXT, nota TEXT, decided_by TEXT NOT NULL, decided_at TEXT NOT NULL,
     propuesta_metodo TEXT, propuesta_cudim TEXT, propuesta_puntaje REAL);
+CREATE TABLE IF NOT EXISTS hom_extra_cudims (
+    codigo_sgh TEXT NOT NULL, cudim TEXT NOT NULL, added_by TEXT NOT NULL, added_at TEXT NOT NULL,
+    PRIMARY KEY (codigo_sgh, cudim));
 CREATE TABLE IF NOT EXISTS hom_audit (
     id INTEGER PRIMARY KEY AUTOINCREMENT, codigo_sgh TEXT NOT NULL, accion TEXT NOT NULL, cudim TEXT, nota TEXT,
     decision_anterior TEXT, cudim_anterior TEXT, usuario TEXT NOT NULL, fecha TEXT NOT NULL);
@@ -85,7 +95,27 @@ def connect(db_path=None):
     db = sqlite3.connect(db_path, timeout=10)
     db.row_factory = sqlite3.Row
     db.executescript(SCHEMA)
+    if "principal" not in {row["name"] for row in db.execute("PRAGMA table_info(hom_decisions)")}:
+        # Bases anteriores a los varios CUDIM: la columna nace vacía (sin principal).
+        db.execute("ALTER TABLE hom_decisions ADD COLUMN principal TEXT")
     return db
+
+
+def item_cudims(db, code, base):
+    """CUDIM de un artículo respondido: el de la respuesta primero, luego los agregados."""
+    extras = [row[0] for row in db.execute("SELECT cudim FROM hom_extra_cudims WHERE codigo_sgh=? ORDER BY added_at, cudim", (code,))]
+    return ([base] if base else []) + [cudim for cudim in extras if cudim != base]
+
+
+def extras_for(db, codes):
+    result = {}
+    codes = list(codes)
+    for offset in range(0, len(codes), 900):
+        batch = codes[offset:offset + 900]
+        for code, cudim in db.execute(f"SELECT codigo_sgh, cudim FROM hom_extra_cudims WHERE codigo_sgh IN ({','.join('?' * len(batch))}) "
+                                      "ORDER BY added_at, cudim", batch):
+            result.setdefault(code, []).append(cudim)
+    return result
 
 
 def publish(items, catalog, excluded, items_path, input_path, published_by, db_path=None,
@@ -151,11 +181,15 @@ def summary(db_path=None):
         db.close()
 
 
-def item_payload(row, catalog_names, username, is_admin):
+def item_payload(row, catalog_names, username, is_admin, extras=()):
     decision = None
     if row["decision"]:
+        codes = ([row["d_cudim"]] if row["d_cudim"] else []) + [cudim for cudim in extras if cudim != row["d_cudim"]]
         decision = {"decision": row["decision"], "cudim": row["d_cudim"], "nombre": catalog_names.get(row["d_cudim"]),
-                    "nota": row["nota"], "by": row["decided_by"], "at": row["decided_at"]}
+                    "nota": row["nota"], "by": row["decided_by"], "at": row["decided_at"],
+                    "cudims": [{"cudim": cudim, "nombre": catalog_names.get(cudim), "agregado": index > 0}
+                               for index, cudim in enumerate(codes)],
+                    "principal": row["principal"] if len(codes) > 1 else None}
     return {
         "codigo_sgh": row["codigo_sgh"],
         "clave": {"TIPO": row["tipo"], "SBS_SCC_CODIGO": row["scc"], "SBS_CODIGO": row["sbs"], "CODIGO": row["codigo"]},
@@ -166,12 +200,12 @@ def item_payload(row, catalog_names, username, is_admin):
     }
 
 
-ITEM_SELECT = ("SELECT i.*, d.decision, d.cudim AS d_cudim, d.nota, d.decided_by, d.decided_at "
+ITEM_SELECT = ("SELECT i.*, d.decision, d.cudim AS d_cudim, d.nota, d.decided_by, d.decided_at, d.principal "
                "FROM hom_items i LEFT JOIN hom_decisions d USING (codigo_sgh) ")
 
 
-def catalog_names_for(db, rows):
-    codes = sorted({row["d_cudim"] for row in rows if row["d_cudim"]})
+def catalog_names_for(db, rows, extras=None):
+    codes = sorted({row["d_cudim"] for row in rows if row["d_cudim"]} | {cudim for values in (extras or {}).values() for cudim in values})
     if not codes:
         return {}
     return dict(db.execute(f"SELECT cudim, nombre FROM hom_catalog WHERE cudim IN ({','.join('?' * len(codes))})", codes))
@@ -191,9 +225,10 @@ def list_items(state, search, page, username, is_admin, db_path=None):
         page = min(max(1, page), pages)
         rows = db.execute(f"{ITEM_SELECT} WHERE {condition} ORDER BY i.puntaje DESC, i.codigo_sgh LIMIT ? OFFSET ?",
                           (*params, PAGE_SIZE, (page - 1) * PAGE_SIZE)).fetchall()
-        names = catalog_names_for(db, rows)
+        extras = extras_for(db, [row["codigo_sgh"] for row in rows if row["decision"]])
+        names = catalog_names_for(db, rows, extras)
         return {"total": total, "page": page, "pages": pages,
-                "items": [item_payload(row, names, username, is_admin) for row in rows]}
+                "items": [item_payload(row, names, username, is_admin, extras.get(row["codigo_sgh"], ())) for row in rows]}
     finally:
         db.close()
 
@@ -217,7 +252,7 @@ def search_catalog(query, db_path=None):
 def save_decision(code, decision, cudim, note, username, is_admin, db_path=None):
     """Guarda, cambia o reabre la validación de un artículo y la audita.
     Devuelve el artículo como lo muestra la pantalla."""
-    if decision not in (*DECISIONS, DECISION_REOPEN):
+    if decision not in (*DECISIONS, DECISION_REOPEN, *CUDIM_ACTIONS):
         raise DecisionError(400, "La decisión no es válida.")
     if not isinstance(code, str) or not hc.SGH_CODE_RE.fullmatch(code):
         raise DecisionError(400, "El código del artículo no es válido.")
@@ -234,11 +269,14 @@ def save_decision(code, decision, cudim, note, username, is_admin, db_path=None)
             previous = db.execute("SELECT * FROM hom_decisions WHERE codigo_sgh=?", (code,)).fetchone()
             if previous and not is_admin and previous["decided_by"].casefold() != username.casefold():
                 raise DecisionError(409, f"Este artículo ya fue validado por {previous['decided_by']}. Solo esa persona o el administrador pueden cambiarlo.")
-            if decision == DECISION_REOPEN:
+            if decision in CUDIM_ACTIONS:
+                chosen = change_cudims(db, item, previous, decision, cudim, username)
+            elif decision == DECISION_REOPEN:
                 if not previous:
                     raise DecisionError(409, "El artículo no tiene una validación que reabrir.")
                 chosen = None
                 db.execute("DELETE FROM hom_decisions WHERE codigo_sgh=?", (code,))
+                db.execute("DELETE FROM hom_extra_cudims WHERE codigo_sgh=?", (code,))
             else:
                 if decision == DECISION_ACCEPT:
                     chosen = item["cudim"]
@@ -252,16 +290,62 @@ def save_decision(code, decision, cudim, note, username, is_admin, db_path=None)
                         decision = DECISION_ACCEPT
                 else:
                     chosen = None
-                db.execute("INSERT OR REPLACE INTO hom_decisions VALUES (?,?,?,?,?,?,?,?,?)",
-                           (code, decision, chosen, note or None, username, now_utc(), item["metodo"], item["cudim"], item["puntaje"]))
+                # Los CUDIM agregados siguen si la respuesta tiene código; el principal, si sigue entre ellos.
+                if chosen:
+                    db.execute("DELETE FROM hom_extra_cudims WHERE codigo_sgh=? AND cudim=?", (code, chosen))
+                else:
+                    db.execute("DELETE FROM hom_extra_cudims WHERE codigo_sgh=?", (code,))
+                codes = item_cudims(db, code, chosen)
+                principal = previous["principal"] if previous and previous["principal"] in codes and len(codes) > 1 else None
+                db.execute("INSERT OR REPLACE INTO hom_decisions (codigo_sgh,decision,cudim,nota,decided_by,decided_at,"
+                           "propuesta_metodo,propuesta_cudim,propuesta_puntaje,principal) VALUES (?,?,?,?,?,?,?,?,?,?)",
+                           (code, decision, chosen, note or None, username, now_utc(), item["metodo"], item["cudim"], item["puntaje"],
+                            principal))
             db.execute("INSERT INTO hom_audit (codigo_sgh,accion,cudim,nota,decision_anterior,cudim_anterior,usuario,fecha) "
                        "VALUES (?,?,?,?,?,?,?,?)",
                        (code, decision, chosen, note or None, previous["decision"] if previous else None,
                         previous["cudim"] if previous else None, username, now_utc()))
         row = db.execute(f"{ITEM_SELECT} WHERE i.codigo_sgh=?", (code,)).fetchone()
-        return item_payload(row, catalog_names_for(db, [row]), username, is_admin)
+        extras = extras_for(db, [code])
+        return item_payload(row, catalog_names_for(db, [row], extras), username, is_admin, extras.get(code, ()))
     finally:
         db.close()
+
+
+def change_cudims(db, item, previous, action, cudim, username):
+    """Agrega o quita un CUDIM de un artículo ya respondido, o marca su principal.
+    Devuelve el código afectado (para la auditoría)."""
+    code = item["codigo_sgh"]
+    if not previous or not previous["cudim"]:
+        raise DecisionError(409, "Primero responda el artículo con un código CUDIM; luego puede agregar otros.")
+    cudim = cudim.strip() if isinstance(cudim, str) else ""
+    codes = item_cudims(db, code, previous["cudim"])
+    if action == ACTION_ADD:
+        if not cudim or not db.execute("SELECT 1 FROM hom_catalog WHERE cudim=?", (cudim,)).fetchone():
+            raise DecisionError(400, "El código CUDIM elegido no está en el catálogo.")
+        if cudim in codes:
+            raise DecisionError(409, f"El artículo ya tiene el CUDIM {cudim}.")
+        db.execute("INSERT INTO hom_extra_cudims VALUES (?,?,?,?)", (code, cudim, username, now_utc()))
+        return cudim
+    if action == ACTION_REMOVE:
+        if cudim == previous["cudim"]:
+            raise DecisionError(409, "El CUDIM de la respuesta no se quita aquí: use «Reabrir» para cambiarlo.")
+        if cudim not in codes:
+            raise DecisionError(409, f"El artículo no tiene el CUDIM {cudim}.")
+        db.execute("DELETE FROM hom_extra_cudims WHERE codigo_sgh=? AND cudim=?", (code, cudim))
+        remaining = [value for value in codes if value != cudim]
+        if previous["principal"] == cudim or len(remaining) < 2:
+            db.execute("UPDATE hom_decisions SET principal=NULL WHERE codigo_sgh=?", (code,))
+        return cudim
+    if action == ACTION_PRINCIPAL:
+        if len(codes) < 2:
+            raise DecisionError(409, "El principal solo se marca cuando el artículo tiene más de un CUDIM.")
+        if cudim not in codes:
+            raise DecisionError(409, f"El artículo no tiene el CUDIM {cudim}.")
+        db.execute("UPDATE hom_decisions SET principal=? WHERE codigo_sgh=?", (cudim, code))
+        return cudim
+    db.execute("UPDATE hom_decisions SET principal=NULL WHERE codigo_sgh=?", (code,))
+    return previous["principal"]
 
 
 def manual_observation(row):
@@ -284,19 +368,39 @@ def export_workbook(generated_by, db_path=None):
         if not run:
             return None
         rows = db.execute("SELECT i.*, d.decision, d.cudim AS d_cudim, d.nota, d.decided_by, d.decided_at, d.propuesta_metodo, "
-                          "d.propuesta_cudim, d.propuesta_puntaje FROM hom_items i LEFT JOIN hom_decisions d USING (codigo_sgh) "
+                          "d.propuesta_cudim, d.propuesta_puntaje, d.principal FROM hom_items i LEFT JOIN hom_decisions d USING (codigo_sgh) "
                           "ORDER BY i.codigo_sgh").fetchall()
+        added = {}
+        for extra in db.execute("SELECT codigo_sgh, cudim, added_by, added_at FROM hom_extra_cudims ORDER BY added_at, cudim"):
+            added.setdefault(extra["codigo_sgh"], []).append(dict(extra))
         names = dict(db.execute("SELECT cudim, nombre FROM hom_catalog"))
         audit = db.execute("SELECT codigo_sgh,accion,cudim,nota,decision_anterior,cudim_anterior,usuario,fecha FROM hom_audit ORDER BY id").fetchall()
         orphans = db.execute("SELECT COUNT(*) FROM hom_decisions d LEFT JOIN hom_items i USING (codigo_sgh) WHERE i.codigo_sgh IS NULL").fetchone()[0]
     finally:
         db.close()
     run_date = run["published_at"][:10]
-    proposal, suggestions, without, pending = [], [], [], []
+    proposal, suggestions, without, pending, pairs, undecided_principal = [], [], [], [], [], []
+    multiple = 0
     for row in rows:
         key = [row["tipo"], row["scc"], row["sbs"], row["codigo"], row["descripcion"]]
         if row["decision"] in (DECISION_ACCEPT, DECISION_OTHER):
-            proposal.append([*key, row["d_cudim"], names.get(row["d_cudim"]), manual_observation(row), row["decided_by"], row["decided_at"], row["nota"]])
+            extras = [extra for extra in added.get(row["codigo_sgh"], []) if extra["cudim"] != row["d_cudim"]]
+            codes = [row["d_cudim"], *(extra["cudim"] for extra in extras)]
+            principal = row["principal"] if len(codes) > 1 and row["principal"] in codes else None
+            # SIS.ITEMS tiene un solo campo: va el único CUDIM o el principal; nunca uno elegido al azar.
+            single = codes[0] if len(codes) == 1 else principal
+            observation = manual_observation(row)
+            if len(codes) > 1:
+                multiple += 1
+                observation += (f" Tiene {len(codes)} códigos CUDIM ({', '.join(codes)}); "
+                                + (f"principal: {principal}." if principal else "sin principal definido: ver hoja Propuesta ITEMS_CUDIM."))
+                if not principal:
+                    undecided_principal.append([row["codigo_sgh"], *key, ", ".join(codes), row["decided_by"]])
+            proposal.append([*key, single, names.get(single), observation, row["decided_by"], row["decided_at"], row["nota"]])
+            mark = lambda cudim: "SÍ" if len(codes) == 1 or cudim == principal else "NO" if principal else "SIN DEFINIR"
+            pairs.append([*key, row["d_cudim"], names.get(row["d_cudim"]), mark(row["d_cudim"]), "Respuesta", row["decided_by"], row["decided_at"]])
+            pairs.extend([*key, extra["cudim"], names.get(extra["cudim"]), mark(extra["cudim"]), "Agregado", extra["added_by"], extra["added_at"]]
+                         for extra in extras)
         elif row["decision"] == DECISION_NONE:
             without.append([row["codigo_sgh"], *key, row["propuesta_cudim"], row["decided_by"], row["decided_at"], row["nota"]])
         elif row["metodo"] in hc.MATCHED_METHODS:
@@ -319,6 +423,8 @@ def export_workbook(generated_by, db_path=None):
         ["  Sugerencias casi seguras que nadie ha validado", len(suggestions)],
         ["  Pendientes de validar", len(pending)],
         ["  Suma de las cuatro partes", len(proposal) + len(without) + len(suggestions) + len(pending)],
+        ["Artículos validados con más de un CUDIM", multiple],
+        ["  Sin principal definido (CUDIM_CODIGO vacío)", len(undecided_principal)],
         ["Artículos excluidos antes del cruce", run["excluded"]],
         ["Validaciones de artículos que ya no están en el cruce", orphans],
     ]
@@ -328,6 +434,11 @@ def export_workbook(generated_by, db_path=None):
         ("Resumen", None, ["Concepto", "Valor"], summary_rows),
         ("Propuesta ITEMS", "Solo artículos validados por una persona. Valores para dos campos nuevos de SIS.ITEMS; no se aplicó nada en Oracle.",
          [*hc.ITEM_KEY_FIELDS, "DESCRIPCION", "CUDIM_CODIGO", "NOMBRE_CUDIM", "CUDIM_OBSERVACION", "VALIDADO_POR", "VALIDADO_EL", "NOTA"], proposal),
+        ("Propuesta ITEMS_CUDIM", "Un artículo puede tener varios CUDIM: una fila por cada par artículo–CUDIM validado. "
+         "PRINCIPAL dice SÍ en el único o el principal, y SIN DEFINIR si tiene varios y nadie marcó el principal.",
+         [*hc.ITEM_KEY_FIELDS, "DESCRIPCION", "CUDIM_CODIGO", "NOMBRE_CUDIM", "PRINCIPAL", "ORIGEN", "REGISTRADO_POR", "REGISTRADO_EL"], pairs),
+        ("Varios sin principal", "Artículos con más de un CUDIM sin principal: su CUDIM_CODIGO en Propuesta ITEMS queda vacío hasta que se marque uno.",
+         ["CODIGO_SGH", *hc.ITEM_KEY_FIELDS, "DESCRIPCION", "CUDIM_CODIGOS", "VALIDADO_POR"], undecided_principal),
         ("Sugerencias sin validar", "Coincidencias casi seguras que nadie ha confirmado. No forman parte de la propuesta hasta que una persona las valide.",
          ["CODIGO_SGH", *hc.ITEM_KEY_FIELDS, "DESCRIPCION", "METODO", "CUDIM_SUGERIDO", "NOMBRE_CUDIM", "PUNTAJE"], suggestions),
         ("Sin CUDIM", "Artículos que una persona marcó como sin código CUDIM.",

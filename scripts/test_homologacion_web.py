@@ -2,6 +2,7 @@
 
     python3 -m unittest discover -s scripts -p 'test_*.py'
 No necesita Oracle ni levantar el servidor. Se omiten si faltan dependencias."""
+import sqlite3
 import tempfile
 import unittest
 from io import BytesIO
@@ -122,7 +123,8 @@ class HomologationWebTest(unittest.TestCase):
     def test_export_has_proposal_pending_and_audit(self):
         self.decide(REVIEW, hw.DECISION_OTHER, "70-001-001", note="=nota", user="ana")
         workbook = openpyxl.load_workbook(BytesIO(hw.export_workbook("admin", self.db)))
-        self.assertEqual(workbook.sheetnames, ["Resumen", "Propuesta ITEMS", "Sugerencias sin validar", "Sin CUDIM", "Pendientes", "Auditoria"])
+        self.assertEqual(workbook.sheetnames, ["Resumen", "Propuesta ITEMS", "Propuesta ITEMS_CUDIM", "Varios sin principal",
+                                               "Sugerencias sin validar", "Sin CUDIM", "Pendientes", "Auditoria"])
         # La propuesta solo lleva lo que validó una persona; lo automático va aparte.
         (validated,) = workbook["Propuesta ITEMS"].iter_rows(min_row=3, values_only=True)
         self.assertEqual((validated[3], validated[5], validated[8]), ("2", "70-001-001", "ana"))
@@ -137,6 +139,66 @@ class HomologationWebTest(unittest.TestCase):
         self.assertEqual([row[0] for row in workbook["Pendientes"].iter_rows(min_row=3, values_only=True)], [NONE])
         self.assertEqual(workbook["Auditoria"].max_row, 3)
 
+
+    def test_item_can_have_several_cudim_and_an_optional_principal(self):
+        with self.assertRaises(hw.DecisionError) as raised:
+            self.decide(REVIEW, hw.ACTION_ADD, "70-001-001")
+        self.assertEqual(raised.exception.status, 409)                      # primero hay que responder
+        self.decide(REVIEW, hw.DECISION_ACCEPT, user="ana")
+        with self.assertRaises(hw.DecisionError):
+            self.decide(REVIEW, hw.ACTION_PRINCIPAL, "20-010-001")          # con un solo CUDIM no hay principal
+        item = self.decide(REVIEW, hw.ACTION_ADD, "70-001-001")
+        self.assertEqual([entry["cudim"] for entry in item["decision"]["cudims"]], ["20-010-001", "70-001-001"])
+        self.assertEqual((item["decision"]["principal"], item["decision"]["cudims"][1]["agregado"]), (None, True))
+        for bad in ("70-001-001", "99-999-999"):                            # repetido o fuera del catálogo
+            with self.assertRaises(hw.DecisionError):
+                self.decide(REVIEW, hw.ACTION_ADD, bad)
+        with self.assertRaises(hw.DecisionError) as raised:
+            self.decide(REVIEW, hw.ACTION_ADD, "14-085-071", user="luis")   # solo quien respondió
+        self.assertEqual(raised.exception.status, 409)
+        with self.assertRaises(hw.DecisionError):
+            self.decide(REVIEW, hw.ACTION_REMOVE, "20-010-001")             # el de la respuesta se cambia con Reabrir
+
+        workbook = openpyxl.load_workbook(BytesIO(hw.export_workbook("admin", self.db)))
+        (proposal,) = workbook["Propuesta ITEMS"].iter_rows(min_row=3, values_only=True)
+        self.assertIsNone(proposal[5])                                      # varios sin principal: no se elige al azar
+        self.assertIn("sin principal definido", proposal[7])
+        pairs = list(workbook["Propuesta ITEMS_CUDIM"].iter_rows(min_row=3, values_only=True))
+        self.assertEqual([(row[5], row[7], row[8]) for row in pairs],
+                         [("20-010-001", "SIN DEFINIR", "Respuesta"), ("70-001-001", "SIN DEFINIR", "Agregado")])
+        self.assertEqual(workbook["Varios sin principal"]["A3"].value, REVIEW)
+
+        item = self.decide(REVIEW, hw.ACTION_PRINCIPAL, "70-001-001", user="admin", admin=True)
+        self.assertEqual(item["decision"]["principal"], "70-001-001")
+        workbook = openpyxl.load_workbook(BytesIO(hw.export_workbook("admin", self.db)))
+        (proposal,) = workbook["Propuesta ITEMS"].iter_rows(min_row=3, values_only=True)
+        self.assertEqual(proposal[5], "70-001-001")
+        self.assertEqual([row[7] for row in workbook["Propuesta ITEMS_CUDIM"].iter_rows(min_row=3, values_only=True)], ["NO", "SÍ"])
+        self.assertEqual(workbook["Varios sin principal"].max_row, 2)
+
+        # Al quitar el principal, o quedar uno solo, ya no hay principal; al reabrir se borra todo.
+        item = self.decide(REVIEW, hw.ACTION_REMOVE, "70-001-001")
+        self.assertEqual(([entry["cudim"] for entry in item["decision"]["cudims"]], item["decision"]["principal"]), (["20-010-001"], None))
+        self.decide(REVIEW, hw.ACTION_ADD, "70-001-001")
+        self.decide(REVIEW, hw.DECISION_REOPEN)
+        item = self.decide(REVIEW, hw.DECISION_ACCEPT)
+        self.assertEqual(len(item["decision"]["cudims"]), 1)
+        actions = [row[0] for row in hw.connect(self.db).execute("SELECT accion FROM hom_audit WHERE codigo_sgh=? ORDER BY id", (REVIEW,))]
+        self.assertEqual(actions, ["ACEPTAR", "AGREGAR", "PRINCIPAL", "QUITAR", "AGREGAR", "REABRIR", "ACEPTAR"])
+
+    def test_added_cudim_survive_a_new_publication_and_old_databases_upgrade(self):
+        self.decide(REVIEW, hw.DECISION_ACCEPT)
+        self.decide(REVIEW, hw.ACTION_ADD, "70-001-001")
+        self.publish(ITEMS)
+        listing = hw.list_items("validados", "", 1, "ana", False, self.db)
+        self.assertEqual([entry["cudim"] for entry in listing["items"][0]["decision"]["cudims"]], ["20-010-001", "70-001-001"])
+        old = self.db.with_name("vieja.sqlite3")
+        with sqlite3.connect(old) as db:
+            db.execute("CREATE TABLE hom_decisions (codigo_sgh TEXT PRIMARY KEY, decision TEXT NOT NULL, cudim TEXT, nota TEXT, "
+                       "decided_by TEXT NOT NULL, decided_at TEXT NOT NULL, propuesta_metodo TEXT, propuesta_cudim TEXT, propuesta_puntaje REAL)")
+            db.execute("INSERT INTO hom_decisions VALUES ('I001-001-002','ACEPTAR','20-010-001',NULL,'ana','2026-12-09',NULL,NULL,NULL)")
+        row = hw.connect(old).execute("SELECT cudim, principal FROM hom_decisions").fetchone()
+        self.assertEqual(tuple(row), ("20-010-001", None))
 
     def test_pending_by_section_keeps_one_item_per_group(self):
         key = lambda code: hw.item_key("I", "1", "1", code)
