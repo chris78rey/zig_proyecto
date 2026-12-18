@@ -11,7 +11,9 @@
 | **Plazo para observaciones** | [fecha límite] |
 
 > **Estado:** enviada al grupo el 17/12/2026 sin preguntas; aplicada en la
-> herramienta ese mismo día (`scripts/item_rules.py`).
+> herramienta ese mismo día (`scripts/item_rules.py`). El 18/12/2026 se amplió
+> la Regla 1 con las descripciones que terminan en «(D)», confirmadas como
+> donaciones por el área usuaria.
 
 ---
 
@@ -33,7 +35,8 @@ sistema hospitalario ni empata, homologa, bloquea o da de baja ningún artículo
 ### Regla 1: Identificación
 
 > Un artículo es **de donación** cuando su descripción (campo `DESCRIPCION`)
-> contiene una palabra que **empieza por «DONAC»**.
+> contiene una palabra que **empieza por «DONAC»**, o cuando **termina en
+> «(D)»**, la marca que usa el SGH para las donaciones.
 
 | Condición | Detalle |
 |---|---|
@@ -42,6 +45,7 @@ sistema hospitalario ni empata, homologa, bloquea o da de baja ningún artículo
 | Mayúsculas y tildes | No se distinguen: cuenta `DONACION`, `DONACIÓN`, `Donación`, `DONACIONES` o `DONAC.` |
 | Posición | En cualquier parte de la descripción |
 | Inicio de palabra | «DONAC» debe estar al inicio de la descripción o ir precedido por un carácter que no sea letra: espacio, paréntesis, guion, guion bajo o punto |
+| Marca «(D)» | Solo cuenta al final de la descripción, con o sin guion bajo o espacio antes: `…_(D)`, `… (D)`. En los datos reales siempre aparece al final |
 
 **Ejemplos que cumplen la regla:**
 
@@ -52,6 +56,8 @@ sistema hospitalario ni empata, homologa, bloquea o da de baja ningún artículo
 | `TIRA ADHESIVA REDONDA_DONACION` | Precedida por guion bajo |
 | `OXITOCINA … AMPOLLA 1 ML-DONACION` | Precedida por guion |
 | `DETERMINACION DE TP (DONACIÓN)` | Con tilde |
+| `GASAS EN ROLLOS_(D)` | Termina en «(D)» |
+| `SABANAS DE TELA HOSPITALARIA (D)` | Termina en «(D)» |
 
 **Ejemplos que no cumplen la regla:**
 
@@ -63,6 +69,8 @@ sistema hospitalario ni empata, homologa, bloquea o da de baja ningún artículo
 | `… IRREGULARES DONAN.DE SANGR` | Es un insumo para donantes de sangre, no una donación |
 | `ALMOHADILLA DE CABEZA EN FORMA DE DONA` | Describe una forma |
 | `PRESURE LEVEL CONTROL (MC DONALD)` | Es una marca |
+| `DETERMINACIONES DE DIMERO-D`, `BOTON DORADO 36-D` | La «D» no está entre paréntesis |
+| `GENERADOR DE MARCAPASOS … BICAMERAL (DDDR)` | Entre paréntesis hay más que una «D» |
 
 ### Regla 2: Exclusión
 
@@ -79,7 +87,8 @@ sistema hospitalario ni empata, homologa, bloquea o da de baja ningún artículo
 ```sql
 SELECT TIPO, SBS_SCC_CODIGO, SBS_CODIGO, CODIGO, DESCRIPCION
 FROM SIS.ITEMS
-WHERE REGEXP_LIKE(DESCRIPCION, '(^|[^A-Z])DONAC', 'i');
+WHERE REGEXP_LIKE(DESCRIPCION, '(^|[^A-Z])DONAC', 'i')
+   OR REGEXP_LIKE(DESCRIPCION, '\(\s*D\s*\)[[:space:].]*$', 'i');
 ```
 
 ---
@@ -88,14 +97,18 @@ WHERE REGEXP_LIKE(DESCRIPCION, '(^|[^A-Z])DONAC', 'i');
 
 Datos de Oracle consultados el **17 de diciembre de 2026**: 23.826 artículos.
 
-| Tipo | Artículos en el catálogo | Cumplen la regla |
-|---|---:|---:|
-| I: Insumos | 10.014 | 115 |
-| M: Medicamentos | 976 | 81 |
-| U | 12.836 | 0 |
-| **Total** | **23.826** | **196** |
+| Tipo | Artículos en el catálogo | Por «DONAC» | Por «(D)» al final | Cumplen la regla |
+|---|---:|---:|---:|---:|
+| I: Insumos | 10.014 | 115 | 180 | 295 |
+| M: Medicamentos | 976 | 81 | 40 | 121 |
+| U | 12.836 | 0 | 23 | 23 |
+| **Total** | **23.826** | **196** | **243** | **439** |
 
 - 194 descripciones dicen `DONACION` y 2 dicen `DONACIÓN` con tilde.
+- Ningún artículo tiene las dos marcas a la vez. Los de «(D)» se crearon entre
+  el 28/06/2016 y el 07/05/2025.
+- La lista con las dos marcas está en `items_donacion_con_D_2026-12-17.csv`,
+  con una columna `REGLA` que dice por cuál cuenta cada artículo.
 - Los artículos se crearon entre el 25/02/2013 y el 11/12/2026.
 - La lista completa se adjunta en `items_donacion_2026-12-17.csv`, con código,
   descripción, unidad, estado, uso y fecha de creación.
@@ -113,7 +126,7 @@ Datos de Oracle consultados el **17 de diciembre de 2026**: 23.826 artículos.
 ## 4. Limitaciones
 
 - **La regla depende del texto de la descripción.** Una donación registrada
-  sin la palabra «donación» en la descripción no se identifica.
+  sin la palabra «donación» ni la marca «(D)» al final no se identifica.
 - **`SIS.ITEMS` no tiene otro campo que marque una donación.** El campo más
   parecido, `CONSIGNACION`, corresponde a otra figura. El campo `ESTADO` tiene
   el mismo valor (`D`) en los 23.826 artículos, así que no sirve para

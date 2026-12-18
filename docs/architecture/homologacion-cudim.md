@@ -72,7 +72,7 @@ vacío, un `codigo_sgh` con otro formato o filas de ejemplo sin borrar.
 1. **Exclusiones.** Los artículos cuyo código está en `excluir_sgh` no se
    cruzan; salen en la hoja «Excluidos». Tampoco se cruzan los artículos de
    donación (`scripts/item_rules.py`: descripción con una palabra que empieza
-   por «DONAC»); el script los añade solo, con fuente «Regla de donación», si
+   por «DONAC» o que termina en «(D)»); el script los añade solo, con fuente «Regla de donación», si
    no están ya en la hoja.
 2. **Normalización**, igual en los dos lados (`normalize`): mayúsculas sin
    tildes; decimales con punto; se quitan las tolerancias (`(+/- 3 cm)`), las

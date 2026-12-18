@@ -7,7 +7,7 @@
 | **Fecha** | 14 de diciembre de 2026 (actualizado el 18 de diciembre de 2026) |
 | **Elaborado por** | Área de Sistemas |
 | **Dirigido a** | Personal técnico que participa en la revisión de artículos y en la homologación con el catálogo CUDIM |
-| **Versión** | 1.1: se agrega la regla de artículos de donación (sección 5) |
+| **Versión** | 1.2: la regla de donación también reconoce la marca «(D)» (sección 5) |
 
 ---
 
@@ -179,14 +179,16 @@ En el catálogo hay artículos creados para registrar productos recibidos en
 donación. La regla para identificarlos se envió a las áreas usuarias y a
 SOFTCASE el 17 de diciembre de 2026 (documento «Regla para identificar y
 excluir artículos de donación», v0.1). No se recibieron preguntas, y la regla
-se aplica en la herramienta desde ese día.
+se aplica en la herramienta desde ese día. El 18 de diciembre de 2026 el área
+usuaria confirmó que las descripciones que terminan en «(D)» también son
+donaciones, y la regla se amplió con ellas.
 
 ### 5.1 Regla aplicada
 
 | Regla | Criterio |
 |---|---|
-| Artículo **de donación** | Su descripción tiene una palabra que **empieza por «DONAC»**: `DONACION`, `DONACIÓN`, `DONACIONES` o `DONAC.`, sin distinguir mayúsculas, minúsculas ni tildes. |
-| Qué **no** cuenta | «DONA» dentro de otra palabra (`POVIDONA`, `ALGODONADO`, `ENDONASAL`, `ORTODONCIA`), insumos para donantes de sangre (`DONANTE`, `DONAN.`) y otros usos (`EN FORMA DE DONA`, `MC DONALD`). |
+| Artículo **de donación** | Su descripción tiene una palabra que **empieza por «DONAC»**: `DONACION`, `DONACIÓN`, `DONACIONES` o `DONAC.`, sin distinguir mayúsculas, minúsculas ni tildes; **o termina en «(D)»**, la marca del SGH para las donaciones (`GASAS EN ROLLOS_(D)`). |
+| Qué **no** cuenta | «DONA» dentro de otra palabra (`POVIDONA`, `ALGODONADO`, `ENDONASAL`, `ORTODONCIA`), insumos para donantes de sangre (`DONANTE`, `DONAN.`) y otros usos (`EN FORMA DE DONA`, `MC DONALD`), y una «D» que no está sola entre paréntesis al final (`DIMERO-D`, `(DDDR)`). |
 
 ### 5.2 Qué hace la herramienta con ellos
 
@@ -203,12 +205,12 @@ empata por cumplirla.
 
 ### 5.3 Situación al 17 de diciembre de 2026
 
-| Tipo | Artículos de donación |
-|---|---:|
-| I: Insumos | 115 |
-| M: Medicamentos | 81 |
-| U | 0 |
-| **Total** | **196** |
+| Tipo | Por «DONAC» | Por «(D)» al final | Artículos de donación |
+|---|---:|---:|---:|
+| I: Insumos | 115 | 180 | 295 |
+| M: Medicamentos | 81 | 40 | 121 |
+| U | 0 | 23 | 23 |
+| **Total** | **196** | **243** | **439** |
 
 Siguen abiertas las preguntas de la regla: si el SGH registra las donaciones en
 otro lugar, qué producto corresponde a `I01-29-33` `(DONACION)`, y si un
