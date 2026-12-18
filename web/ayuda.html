@@ -1,0 +1,253 @@
+<!doctype html>
+<html lang="es">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <meta name="theme-color" content="#102b36" />
+    <title>Ayuda · Revisión de artículos y homologación CUDIM</title>
+    <link rel="stylesheet" href="/css/items.css" />
+    <link rel="stylesheet" href="/css/ayuda.css" />
+  </head>
+  <body>
+    <main class="page-shell help-shell">
+      <div class="page-toolbar">
+        <span class="help-nav">
+          <a class="back-link" href="/items/review">← Revisión de artículos</a>
+          <a class="back-link" href="/homologacion">← Homologación CUDIM</a>
+        </span>
+        <button id="print" class="logout-button" type="button">Imprimir</button>
+      </div>
+
+      <header class="panel help-hero">
+        <p class="eyebrow">MANUAL DE USUARIO</p>
+        <h1>Cómo revisar artículos y validar la homologación CUDIM</h1>
+        <p class="intro">Esta guía es para el personal técnico que decide si dos artículos son el mismo producto
+          y si el código CUDIM propuesto es el correcto. Las imágenes son de una copia de prueba de la aplicación:
+          los artículos son reales, pero ninguna de las decisiones que se ven aquí se guardó en el sistema.</p>
+        <nav class="help-toc" aria-label="Contenido">
+          <a href="#antes">1. Antes de empezar</a>
+          <a href="#empates">2. Revisión de artículos parecidos</a>
+          <a href="#cudim">3. Homologación CUDIM</a>
+          <a href="#reglas">4. Qué artículos no aparecen</a>
+          <a href="#preguntas">5. Preguntas frecuentes</a>
+        </nav>
+      </header>
+
+      <section id="antes" class="panel help-section">
+        <h2>1. Antes de empezar</h2>
+        <div class="help-calm">
+          <p><strong>Nada de lo que haga aquí cambia el sistema del hospital.</strong> La aplicación solo lee la información
+            y guarda sus respuestas aparte. Los cambios reales se hacen después, con aprobación formal del área.</p>
+          <p><strong>Cada respuesta queda guardada con su usuario, la fecha y la hora.</strong> La decisión sobre si dos
+            productos son iguales es suya, porque usted conoce el producto.</p>
+          <p><strong>Si no está seguro, no responda.</strong> Deje el artículo pendiente para usted o para un colega.</p>
+        </div>
+
+        <h3>Entrar a la aplicación</h3>
+        <div class="help-step">
+          <figure class="help-shot narrow">
+            <img src="/img/ayuda/login.png" alt="Pantalla de inicio de sesión con los campos Usuario Oracle y Contraseña" width="480" height="600" loading="lazy" />
+          </figure>
+          <ol>
+            <li>Abra el navegador y vaya a <code>http://192.168.60.74:8765/login</code>.</li>
+            <li>Escriba su <strong>usuario de Oracle</strong> y su <strong>contraseña</strong>, los mismos del sistema del hospital.</li>
+            <li>Pulse <strong>«Conectar con Oracle»</strong>.</li>
+          </ol>
+          <p class="help-note">La sesión dura hasta 8 horas. Si vence o se reinicia la aplicación, le volverá a pedir la contraseña.
+            Sus respuestas ya guardadas no se pierden.</p>
+        </div>
+      </section>
+
+      <section id="empates" class="panel help-section">
+        <h2>2. Revisión de artículos parecidos (empates)</h2>
+        <p>La aplicación busca artículos del mismo tipo con descripciones parecidas y los junta en <strong>grupos</strong>.
+          Usted decide, dentro de cada grupo, cuáles son <strong>el mismo producto</strong> y cuál código se conserva
+          (el <strong>maestro</strong>), y cuáles <strong>no se deben empatar</strong>.</p>
+
+        <h3>Paso 1. Abrir la comparación</h3>
+        <figure class="help-shot">
+          <img src="/img/ayuda/comparaciones.png" alt="Lista de comparaciones guardadas con una comparación de tipo I" width="1200" height="350" loading="lazy" />
+        </figure>
+        <p>Vaya a <a href="/items/review">Revisión de artículos</a>. En «Comparaciones guardadas», pulse la comparación del tipo
+          que le corresponde: <strong>Tipo I</strong> para insumos, <strong>Tipo M</strong> para medicamentos.
+          Se abre en otra pestaña.</p>
+
+        <h3>Paso 2. Ubicar sus grupos</h3>
+        <figure class="help-shot">
+          <img src="/img/ayuda/grupos.png" alt="Lista de grupos con la barra de avance y los filtros de búsqueda" width="1200" height="750" loading="lazy" />
+        </figure>
+        <p>Arriba se ve el avance de toda la comparación: cuántos grupos faltan. Debajo están los filtros y la lista de grupos.</p>
+        <figure class="help-shot">
+          <img src="/img/ayuda/buscar.png" alt="Filtros: Buscar, Sección, Subsección y Estado del grupo" width="1200" height="204" loading="lazy" />
+        </figure>
+        <ul>
+          <li><strong>Buscar:</strong> escriba parte de la descripción, un código o el nombre de una sección (por ejemplo «guante 7» u «odontológico»).</li>
+          <li><strong>Sección y Subsección:</strong> muestre solo los grupos de su área.</li>
+          <li><strong>Estado del grupo:</strong> «Pendientes» muestra lo que falta; «Todos» incluye lo ya revisado.</li>
+        </ul>
+        <p>Cuando encuentre un grupo que conoce, pulse <strong>«Trabajar en este grupo»</strong>. Así lo revisa a solas.
+          Si otra persona ya está en ese grupo, verá un aviso; en ese caso conviene elegir otro.</p>
+
+        <h3>Paso 3. Revisar las tarjetas del grupo</h3>
+        <figure class="help-shot">
+          <img src="/img/ayuda/grupo.png" alt="Grupo de tres artículos: dos tiras de lija de 2.5 mm y una de 4 mm" width="1200" height="1109" loading="lazy" />
+        </figure>
+        <p>Cada tarjeta es un artículo del sistema, con su descripción, sección, código, stock, precio y movimientos.
+          Compárelas con cuidado: un parecido alto en el texto <strong>no</strong> significa que sean el mismo producto.
+          En el ejemplo, las dos tiras de 2.5 mm son el mismo producto, pero la de 4 mm es otra medida.</p>
+
+        <h3>Paso 4. Juntar los que son el mismo producto y elegir el maestro</h3>
+        <figure class="help-shot">
+          <img src="/img/ayuda/maestro.png" alt="Subgrupo en formación con dos artículos; uno marcado como MAESTRO" width="1200" height="1033" loading="lazy" />
+        </figure>
+        <ol>
+          <li>Pulse <strong>«Añadir →»</strong> en cada artículo que sea el mismo producto. Pasan al cuadro de la derecha.</li>
+          <li>En el cuadro de la derecha, pulse la tarjeta cuyo código se debe <strong>conservar</strong>. Queda marcada
+            como <strong>«MAESTRO · conservar esta clave»</strong>. Normalmente es el que tiene más movimientos o el que
+            se usa hoy.</li>
+          <li>Pulse <strong>«Confirmar subgrupo y guardar maestro»</strong>. Este botón solo se activa cuando hay dos o
+            más artículos y un maestro elegido.</li>
+        </ol>
+        <p class="help-note">Si añadió uno por error, pulse <strong>«Quitar»</strong> o <strong>«Devolver aquí»</strong>
+          antes de confirmar. En un mismo grupo puede crear varios subgrupos, por ejemplo uno por cada medida.</p>
+
+        <h3>Paso 5. Marcar los que no se deben empatar</h3>
+        <figure class="help-shot">
+          <img src="/img/ayuda/no-empatar.png" alt="Ventana de confirmación «Marcar como no empatable» con los botones Cancelar y Sí, guardar a mi nombre" width="1200" height="750" loading="lazy" />
+        </figure>
+        <p>Si un artículo es un producto distinto, pulse <strong>«No empatar»</strong> en su tarjeta. Se abre una ventana
+          que muestra el artículo y le recuerda que la decisión se guardará a su nombre. Pulse
+          <strong>«Sí, guardar a mi nombre»</strong> para confirmar, o <strong>«Cancelar»</strong> si se arrepiente.
+          Nada se guarda hasta que confirma.</p>
+        <p>Si ninguno de los artículos del grupo es igual a otro, use <strong>«Marcar grupo como no empatable»</strong>
+          para marcarlos todos de una vez.</p>
+
+        <h3>Paso 6. Comprobar que el grupo quedó resuelto</h3>
+        <figure class="help-shot">
+          <img src="/img/ayuda/resuelto.png" alt="Grupo resuelto: un subgrupo confirmado, un artículo marcado para no empatar y cero por revisar" width="1200" height="696" loading="lazy" />
+        </figure>
+        <p>El grupo está terminado cuando «Aún por revisar» llega a <strong>0</strong>: cada artículo está en un subgrupo
+          confirmado o marcado para no empatar. Pulse <strong>«← Volver a la lista de grupos»</strong> para seguir con
+          otro. En «Historial del grupo» puede ver quién decidió qué y cuándo.</p>
+        <p class="help-warning"><strong>Importante:</strong> una vez guardada, una decisión de empates solo la puede
+          reabrir el administrador. Si se equivocó, avísele indicando el grupo y el artículo.</p>
+      </section>
+
+      <section id="cudim" class="panel help-section">
+        <h2>3. Homologación CUDIM (insumos)</h2>
+        <p>Para cada insumo del hospital, la aplicación propone el código del catálogo CUDIM que más se le parece.
+          Usted responde si la propuesta es correcta. Solo entra en el resultado final lo que una persona confirma.</p>
+
+        <h3>Paso 1. Abrir la homologación</h3>
+        <figure class="help-shot">
+          <img src="/img/ayuda/hom-inicio.png" alt="Página de homologación con las pestañas, el buscador y la explicación «¿Qué tengo que hacer aquí?»" width="1200" height="750" loading="lazy" />
+        </figure>
+        <p>Vaya a <a href="/homologacion">Homologación CUDIM</a>. La primera vez, lea el recuadro
+          <strong>«¿Qué tengo que hacer aquí?»</strong>; después puede cerrarlo pulsando su título.</p>
+        <ul>
+          <li><strong>Por revisar:</strong> propuestas dudosas. Empiece por aquí.</li>
+          <li><strong>Sin coincidencia:</strong> insumos para los que no se encontró un código parecido.</li>
+          <li><strong>Casi seguros, sin validar:</strong> propuestas muy parecidas que igual necesitan su confirmación.</li>
+          <li><strong>Validados:</strong> lo que ya respondió alguien.</li>
+          <li><strong>Buscar:</strong> por descripción, código del hospital o código CUDIM.</li>
+        </ul>
+
+        <h3>Paso 2. Leer cada fila</h3>
+        <figure class="help-shot">
+          <img src="/img/ayuda/hom-lista.png" alt="Tabla con el producto del hospital, la sugerencia CUDIM, el parecido, en qué fijarse y los tres botones de respuesta" width="1200" height="750" loading="lazy" />
+        </figure>
+        <ul>
+          <li><strong>Producto en el sistema del hospital:</strong> cómo está escrito el insumo en el SGH.</li>
+          <li><strong>Sugerencia automática del catálogo CUDIM:</strong> el código que propone la computadora.</li>
+          <li><strong>Parecido:</strong> de 0 a 100, qué tan parecidos son los nombres. No es una garantía. Por debajo de 90, tómelo solo como una pista.</li>
+          <li><strong>En qué fijarse:</strong> diferencias que encontró la computadora, como medidas o palabras que faltan.</li>
+        </ul>
+
+        <h3>Paso 3. Responder</h3>
+        <p>Cada fila tiene tres respuestas. <strong>Se guardan al instante</strong>: no hay botón de guardar.</p>
+        <ul>
+          <li><strong>«✓ Sí, es el mismo»:</strong> el código propuesto corresponde al producto del hospital.</li>
+          <li><strong>«No, es otro…»:</strong> el producto está en CUDIM, pero con otro código (vea el paso 4).</li>
+          <li><strong>«No está en el catálogo»:</strong> el producto no tiene equivalente en CUDIM.</li>
+        </ul>
+        <figure class="help-shot">
+          <img src="/img/ayuda/hom-respondido.png" alt="Fila ya respondida que muestra el código elegido, el usuario, la fecha y el botón Reabrir" width="1200" height="208" loading="lazy" />
+        </figure>
+        <p>La fila respondida muestra el código elegido, quién respondió y la fecha.</p>
+
+        <h3>Paso 4. Elegir otro código</h3>
+        <figure class="help-shot">
+          <img src="/img/ayuda/hom-otro.png" alt="Opciones parecidas que encontró la computadora y buscador del catálogo CUDIM" width="1200" height="750" loading="lazy" />
+        </figure>
+        <p>Al pulsar <strong>«No, es otro…»</strong> se abren dos ayudas:</p>
+        <ul>
+          <li><strong>Opciones parecidas que encontró la computadora:</strong> pulse <strong>«Es este»</strong> en la correcta.</li>
+          <li><strong>Buscador del catálogo CUDIM:</strong> escriba al menos 3 letras del nombre o el código y elija el producto.</li>
+        </ul>
+        <p>Si quiere dejar una aclaración, escríbala en <strong>«Comentario (opcional)»</strong>; se guarda junto a su respuesta.</p>
+
+        <h3>Paso 5. Corregir una respuesta</h3>
+        <figure class="help-shot">
+          <img src="/img/ayuda/hom-validados.png" alt="Pestaña Validados con dos respuestas y el botón Reabrir" width="1200" height="508" loading="lazy" />
+        </figure>
+        <p>En la pestaña <strong>«Validados»</strong> busque la fila y pulse <strong>«Reabrir»</strong>. Vuelve a quedar
+          pendiente y puede responder de nuevo. El historial conserva la respuesta anterior.</p>
+
+        <h3>Atajos de teclado</h3>
+        <p class="help-keys"><kbd>↑</kbd><kbd>↓</kbd> moverse entre filas · <kbd>S</kbd> sí, es el mismo ·
+          <kbd>B</kbd> buscar otro · <kbd>N</kbd> no está en el catálogo · <kbd>R</kbd> reabrir ·
+          <kbd>Enter</kbd> ver opciones</p>
+      </section>
+
+      <section id="reglas" class="panel help-section">
+        <h2>4. Qué artículos no aparecen y por qué</h2>
+        <p>Para que la revisión sea más corta, la aplicación aparta algunos artículos antes de mostrarlos. No se borran:
+          quedan en un listado que tiene el administrador.</p>
+        <table class="help-table">
+          <thead><tr><th>Artículos</th><th>Regla</th><th>Dónde no aparecen</th></tr></thead>
+          <tbody>
+            <tr><td><strong>Inactivos</strong></td>
+              <td>Sin ningún movimiento desde el 1 de enero de hace tres años (hoy, desde el 01/01/2023).</td>
+              <td>Revisión de artículos parecidos.</td></tr>
+            <tr><td><strong>De donación</strong></td>
+              <td>Su descripción tiene una palabra que empieza por «DONAC» (DONACION, DONACIÓN, DONAC.).
+                No cuentan POVIDONA, DONANTE ni ORTODONCIA.</td>
+              <td>Revisión de artículos parecidos, candidatos a bloqueo y homologación CUDIM.</td></tr>
+            <tr><td><strong>Otros tipos</strong></td>
+              <td>Solo se comparan artículos del mismo tipo: insumos con insumos y medicamentos con medicamentos.
+                La homologación CUDIM es solo para insumos.</td>
+              <td>—</td></tr>
+          </tbody>
+        </table>
+        <p>Si busca un artículo y no lo encuentra, puede ser por una de estas reglas. Consulte al administrador.</p>
+      </section>
+
+      <section id="preguntas" class="panel help-section">
+        <h2>5. Preguntas frecuentes</h2>
+        <details><summary>¿Mis respuestas cambian algo en el sistema del hospital?</summary>
+          <p>No. Se guardan solo en esta aplicación. Cualquier cambio en el sistema del hospital se hace después, con
+            aprobación formal del área responsable.</p></details>
+        <details><summary>Me equivoqué al empatar o al marcar «No empatar». ¿Qué hago?</summary>
+          <p>Avise al administrador con el grupo y el artículo. Solo él puede reabrir decisiones de empates.
+            En la homologación CUDIM, en cambio, usted mismo puede pulsar «Reabrir».</p></details>
+        <details><summary>Otra persona está en el mismo grupo.</summary>
+          <p>Verá un aviso al entrar. Lo mejor es elegir otro grupo para no
+            duplicar el trabajo, o ponerse de acuerdo con esa persona.</p></details>
+        <details><summary>No estoy seguro de si dos artículos son el mismo.</summary>
+          <p>No responda. Déjelo pendiente para consultarlo o para que lo revise un colega con más conocimiento del producto.</p></details>
+        <details><summary>La página me devolvió a «Iniciar sesión».</summary>
+          <p>La sesión se cerró: dura hasta 8 horas, y también se cierra si se reinicia la aplicación. Vuelva a entrar; lo que ya guardó sigue ahí.</p></details>
+        <details><summary>¿Cuál conviene elegir como maestro?</summary>
+          <p>El código que se debe conservar: normalmente el que se usa hoy, el que tiene más movimientos o el que
+            tiene la descripción más completa. Si duda, consulte con su área.</p></details>
+      </section>
+
+      <footer>Aplicación de apoyo a la depuración del catálogo de artículos · Área de Sistemas</footer>
+    </main>
+    <script>
+      document.querySelector("#print").addEventListener("click", () => window.print());
+      // Al imprimir se abren todas las preguntas frecuentes.
+      window.addEventListener("beforeprint", () => document.querySelectorAll("details").forEach(item => { item.open = true; }));
+    </script>
+  </body>
+</html>
