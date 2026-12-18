@@ -4,10 +4,10 @@
 
 | | |
 |---|---|
-| **Fecha** | 14 de diciembre de 2026 |
+| **Fecha** | 14 de diciembre de 2026 (actualizado el 18 de diciembre de 2026) |
 | **Elaborado por** | Área de Sistemas |
 | **Dirigido a** | Personal técnico que participa en la revisión de artículos y en la homologación con el catálogo CUDIM |
-| **Versión** | 1.0 |
+| **Versión** | 1.1: se agrega la regla de artículos de donación (sección 5) |
 
 ---
 
@@ -43,8 +43,9 @@ La herramienta tiene dos módulos.
   - qué artículos son **el mismo producto** y cuál conserva el código
     principal (*maestro*);
   - qué artículos **no deben empatarse** porque son productos distintos.
+- No compara los artículos inactivos ni los de donación (secciones 4 y 5).
 - Genera reportes de apoyo: empates a realizar, grupos pendientes, artículos
-  inactivos y candidatos a bloqueo.
+  fuera de la comparación (inactivos y de donación) y candidatos a bloqueo.
 
 ### 2.2 Validación de la homologación SGH – CUDIM
 
@@ -54,6 +55,7 @@ La herramienta tiene dos módulos.
   elige otro código o indica que el producto no está en el catálogo.
 - Solo lo que una persona confirma entra en la propuesta final. Ninguna
   sugerencia automática pasa al resultado sin validación humana.
+- Los insumos de donación no se homologan (sección 5).
 
 ### 2.3 Lo que la herramienta **no** hace
 
@@ -93,7 +95,7 @@ funcionamiento de la herramienta.
 | Disponibilidad y funcionamiento de la aplicación | **Área de Sistemas** | Que la aplicación esté levantada, accesible y opere según lo descrito en este informe. |
 | Acceso de usuarios | **Área de Sistemas** | El ingreso usa el usuario y la contraseña de Oracle de cada persona. |
 | Registro fiel de las decisiones | **Área de Sistemas** | Que cada decisión quede guardada tal como la ingresó el usuario, con su nombre, fecha y hora. |
-| Extracción de datos para los reportes | **Área de Sistemas** | Que los reportes reflejen los datos de Oracle en la fecha de consulta, con los criterios descritos en la sección 4. |
+| Extracción de datos para los reportes | **Área de Sistemas** | Que los reportes reflejen los datos de Oracle en la fecha de consulta, con los criterios descritos en las secciones 4 y 5. |
 | Decidir si dos o más artículos son el mismo producto | **Personal técnico que registra la decisión** | Incluye elegir el código maestro y marcar artículos como «no empatables». |
 | Validar la homologación con el catálogo CUDIM | **Personal técnico que registra la validación** | Confirmar, corregir o descartar cada propuesta. |
 | Decidir el bloqueo o la baja de artículos | **Áreas usuarias responsables del catálogo** | Los reportes de candidatos a bloqueo son referenciales. Antes de bloquear hay que verificar saldos, uso vigente y procesos en curso. |
@@ -160,6 +162,8 @@ formalmente.** En particular, debe confirmar:
 4. El significado de los campos y códigos usados como referencia: tipos de
    artículo (`I`, `M`, `U`), el campo `USO` (`A` / `P`) y el estado del
    artículo.
+5. Si el sistema registra las **donaciones** en algún campo, tabla o tipo de
+   ingreso, además de la descripción del artículo (ver sección 5).
 
 **Mientras no se tenga esa confirmación, las clasificaciones de «activo»,
 «inactivo» y «candidato a bloqueo» deben tomarse como referenciales.** Las
@@ -169,7 +173,52 @@ volverán a generar los reportes.
 
 ---
 
-## 5. Limitaciones conocidas
+## 5. Artículos de donación
+
+En el catálogo hay artículos creados para registrar productos recibidos en
+donación. La regla para identificarlos se envió a las áreas usuarias y a
+SOFTCASE el 17 de diciembre de 2026 (documento «Regla para identificar y
+excluir artículos de donación», v0.1). No se recibieron preguntas, y la regla
+se aplica en la herramienta desde ese día.
+
+### 5.1 Regla aplicada
+
+| Regla | Criterio |
+|---|---|
+| Artículo **de donación** | Su descripción tiene una palabra que **empieza por «DONAC»**: `DONACION`, `DONACIÓN`, `DONACIONES` o `DONAC.`, sin distinguir mayúsculas, minúsculas ni tildes. |
+| Qué **no** cuenta | «DONA» dentro de otra palabra (`POVIDONA`, `ALGODONADO`, `ENDONASAL`, `ORTODONCIA`), insumos para donantes de sangre (`DONANTE`, `DONAN.`) y otros usos (`EN FORMA DE DONA`, `MC DONALD`). |
+
+### 5.2 Qué hace la herramienta con ellos
+
+- **No los compara** en la revisión de similares, tengan o no movimientos.
+- **Los lista aparte**, en la hoja «Donaciones» del reporte de artículos fuera
+  de la comparación.
+- **No los evalúa** en el reporte de candidatos a bloqueo. El resumen del
+  reporte indica cuántos dejó fuera.
+- **No los homologa** con el catálogo CUDIM.
+
+Como en el resto de la herramienta, la regla no modifica el sistema
+hospitalario: ningún artículo de donación se bloquea, se da de baja ni se
+empata por cumplirla.
+
+### 5.3 Situación al 17 de diciembre de 2026
+
+| Tipo | Artículos de donación |
+|---|---:|
+| I: Insumos | 115 |
+| M: Medicamentos | 81 |
+| U | 0 |
+| **Total** | **196** |
+
+Siguen abiertas las preguntas de la regla: si el SGH registra las donaciones en
+otro lugar, qué producto corresponde a `I01-29-33` `(DONACION)`, y si un
+artículo de donación que es el mismo producto que uno regular debe empatarse
+con él. Si las respuestas cambian el criterio, se ajustará la regla y se
+volverán a generar los reportes.
+
+---
+
+## 6. Limitaciones conocidas
 
 - **Similitud por texto.** Las agrupaciones y las propuestas CUDIM se basan en
   el parecido de las descripciones. Errores de digitación, abreviaturas o
@@ -183,10 +232,12 @@ volverán a generar los reportes.
 - **Alcance de la homologación CUDIM.** El catálogo CUDIM es de dispositivos
   médicos. La homologación se hizo solo sobre artículos de tipo **I
   (insumos)**.
+- **Donaciones por texto.** Un artículo de donación cuya descripción no diga
+  «donación» no se identifica. `SIS.ITEMS` no tiene otro campo que la marque.
 
 ---
 
-## 6. Recomendaciones
+## 7. Recomendaciones
 
 1. Solicitar a **SOFTCASE** la confirmación formal de lo indicado en la
    sección 4.3 y adjuntarla a este informe.
@@ -201,7 +252,7 @@ volverán a generar los reportes.
 
 ---
 
-## 7. Conformidad
+## 8. Conformidad
 
 Las personas abajo firmantes declaran conocer el alcance de la herramienta y la
 distribución de responsabilidades descrita en este informe.
