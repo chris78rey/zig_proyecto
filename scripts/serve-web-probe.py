@@ -37,6 +37,10 @@ ITEM_PRIMARY_KEY_FIELDS = ("TIPO", "SBS_SCC_CODIGO", "SBS_CODIGO", "CODIGO")
 LOCAL_HOST = "127.0.0.1"
 PORT = 8765
 LAN_MIN_PREFIX = 16
+# WEB_LAN_CIDR=privadas acepta cualquier equipo con dirección privada (RFC 1918),
+# sea cual sea su subred; las direcciones públicas siguen fuera.
+LAN_ALL_PRIVATE = "privadas"
+PRIVATE_NETWORKS = tuple(ipaddress.ip_network(cidr) for cidr in ("10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16"))
 LAN_BIND_RETRY_SECONDS = 30
 REQUEST_TIMEOUT_SECONDS = 30
 MAX_CONNECTIONS = 64
@@ -97,12 +101,18 @@ def load_lan_config():
         if not cidr:
             raise ValueError("falta WEB_LAN_CIDR")
         address = ipaddress.ip_address(host)
-        network = ipaddress.ip_network(cidr, strict=False)
-        if address.version != 4 or network.version != 4:
+        if cidr.casefold() == LAN_ALL_PRIVATE:
+            networks = PRIVATE_NETWORKS
+        else:
+            network = ipaddress.ip_network(cidr, strict=False)
+            if network.version != 4:
+                raise ValueError("WEB_LAN_HOST y WEB_LAN_CIDR deben ser IPv4")
+            if not network.is_private or network.prefixlen < LAN_MIN_PREFIX:
+                raise ValueError(f"WEB_LAN_CIDR debe ser una red privada /{LAN_MIN_PREFIX} o más estrecha, o «{LAN_ALL_PRIVATE}»")
+            networks = (network,)
+        if address.version != 4:
             raise ValueError("WEB_LAN_HOST y WEB_LAN_CIDR deben ser IPv4")
-        if not network.is_private or network.prefixlen < LAN_MIN_PREFIX:
-            raise ValueError(f"WEB_LAN_CIDR debe ser una red privada /{LAN_MIN_PREFIX} o más estrecha")
-        if address not in network:
+        if not any(address in network for network in networks):
             raise ValueError("WEB_LAN_HOST debe pertenecer a WEB_LAN_CIDR")
         if insecure_http:
             if cert or key:
@@ -119,7 +129,7 @@ def load_lan_config():
     except (ValueError, OSError) as error:
         log_event(f"Acceso LAN deshabilitado: {error}")
         return None
-    return {"host": str(address), "network": network, "tls": context,
+    return {"host": str(address), "networks": networks, "tls": context,
             "scheme": "https" if context else "http"}
 
 
@@ -1805,7 +1815,7 @@ class Handler(BaseHTTPRequestHandler):
         if lan:
             allowed_hosts = {f"{lan['host']}:{PORT}"}
             allowed_origins = {f"{lan['scheme']}://{lan['host']}:{PORT}"}
-            if client not in lan["network"]:
+            if not any(client in network for network in lan["networks"]):
                 return False
         else:
             allowed_hosts = {f"{LOCAL_HOST}:{PORT}", f"localhost:{PORT}"}
@@ -2645,7 +2655,7 @@ if __name__ == "__main__":
                     warned = True
                 time.sleep(LAN_BIND_RETRY_SECONDS)
                 continue
-            print(f"Acceso LAN: {LAN['scheme']}://{LAN['host']}:{PORT}/ (solo {LAN['network']})"
+            print(f"Acceso LAN: {LAN['scheme']}://{LAN['host']}:{PORT}/ (solo {', '.join(map(str, LAN['networks']))})"
                   + ("" if LAN["tls"] else " SIN CIFRAR"), flush=True)
             try:
                 lan_server.serve_forever()
