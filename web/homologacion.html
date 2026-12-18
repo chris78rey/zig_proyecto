@@ -76,7 +76,7 @@
         <div class="hom-grid-head">
           <p id="count" class="hom-count" role="status"></p>
           <p class="hom-keys" aria-label="Atajos de teclado">
-            Con el teclado: <kbd>↑</kbd><kbd>↓</kbd> moverse · <kbd>S</kbd> sí, es el mismo · <kbd>B</kbd> buscar otro · <kbd>N</kbd> no está en el catálogo · <kbd>R</kbd> reabrir · <kbd>Enter</kbd> ver opciones
+            Con el teclado: <kbd>↑</kbd><kbd>↓</kbd> moverse · <kbd>S</kbd> sí, es el mismo · <kbd>B</kbd> buscar otro · <kbd>N</kbd> no está en el catálogo · <kbd>R</kbd> reabrir · <kbd>A</kbd> agregar otro CUDIM · <kbd>Enter</kbd> ver opciones
           </p>
         </div>
         <div class="hom-grid-wrap">
@@ -235,11 +235,41 @@
         if (item.decision) {
           const done = item.decision;
           const summary = el("div", "hom-done");
-          summary.append(el("strong", "", done.decision === "SIN_CUDIM" ? "No está en el catálogo" : `✓ Es ${done.cudim}`));
-          if (done.decision === "OTRO") summary.append(el("span", "hom-name", done.nombre || "Código fuera del catálogo actual"));
+          const codes = done.cudims || [];
+          if (done.decision === "SIN_CUDIM") summary.append(el("strong", "", "No está en el catálogo"));
+          else if (codes.length < 2) {
+            summary.append(el("strong", "", `✓ Es ${done.cudim}`));
+            if (done.decision === "OTRO") summary.append(el("span", "hom-name", done.nombre || "Código fuera del catálogo actual"));
+          } else {
+            summary.append(el("strong", "", `✓ ${codes.length} códigos CUDIM`));
+            const list = el("ul", "hom-cudims");
+            codes.forEach(entry => {
+              const isPrincipal = entry.cudim === done.principal;
+              const chip = el("li", `hom-cudim${isPrincipal ? " principal" : ""}`);
+              if (item.can_change) chip.append(button("star", isPrincipal ? "★" : "☆",
+                isPrincipal ? "Es el principal. Pulse para quitarle la marca" : "Marcar como principal (opcional)",
+                () => decide(item, isPrincipal ? "SIN_PRINCIPAL" : "PRINCIPAL", entry.cudim)));
+              else if (isPrincipal) chip.append(el("span", "star", "★"));
+              const text = el("span", "hom-cudim-text");
+              text.append(el("b", "", entry.cudim), el("span", "hom-name", entry.nombre || "Código fuera del catálogo actual"));
+              chip.append(text);
+              if (item.can_change && entry.agregado) chip.append(button("remove", "✕", `Quitar ${entry.cudim} de este artículo`,
+                () => decide(item, "QUITAR", entry.cudim)));
+              chip.title = isPrincipal ? "CUDIM principal" : "";
+              list.append(chip);
+            });
+            summary.append(list);
+            if (!done.principal) summary.append(el("small", "hom-muted", "Sin principal: márquelo con ☆ solo si lo sabe."));
+          }
           summary.append(el("small", "", `${done.by} · ${day(done.at)}${done.nota ? " · " + done.nota : ""}`));
           decision.append(summary);
-          if (item.can_change) decision.append(button("ghost", "Reabrir", "Borrar esta respuesta para responder de nuevo (tecla R)", () => decide(item, "REABRIR")));
+          if (item.can_change) {
+            const changes = el("div", "hom-done-actions");
+            if (done.decision !== "SIN_CUDIM") changes.append(button("ghost", "+ Agregar otro CUDIM",
+              "Este artículo corresponde a más de un código CUDIM (tecla A)", () => openDetail(row, item, true, true)));
+            changes.append(button("ghost", "Reabrir", "Borrar esta respuesta para responder de nuevo (tecla R)", () => decide(item, "REABRIR")));
+            decision.append(changes);
+          }
         } else {
           const actions = el("div", "hom-actions");
           if (proposal) actions.append(button(isLow(item) ? "ghost" : "", "✓ Sí, es el mismo", "El producto del catálogo que se propone es el mismo que el del hospital (tecla S)", () => decide(item, "ACEPTAR")));
@@ -267,8 +297,46 @@
         return line;
       }
 
-      function openDetail(row, item, focusSearch) {
+      function searchPanel(item, title, label, onPick) {
+        const panel = el("div");
+        panel.append(el("h3", "", title));
+        const input = el("input", "hom-search-input");
+        input.type = "search";
+        input.maxLength = 100;
+        input.placeholder = "Escriba parte del nombre o el código (mínimo 3 letras)";
+        const hint = el("p", "hom-muted");
+        const results = el("ul", "hom-candidates");
+        let timer = null, sequence = 0;
+        input.addEventListener("input", () => {
+          clearTimeout(timer);
+          timer = setTimeout(async () => {
+            const current = ++sequence, query = input.value.trim();
+            if (query.length < 3) { results.replaceChildren(); hint.textContent = ""; return; }
+            try {
+              const response = await fetch(`/api/v1/homologacion/cudim?q=${encodeURIComponent(query)}`);
+              const body = await response.json();
+              if (current !== sequence) return;
+              if (!response.ok) throw new Error(body.error || "No se pudo buscar.");
+              hint.textContent = !body.results.length ? "Ningún código CUDIM contiene todas esas palabras."
+                : body.results.length >= 20 ? "Se muestran los 20 primeros; añade palabras para afinar." : "";
+              results.replaceChildren(...body.results.map(result => {
+                const line = el("li", "hom-candidate");
+                const text = el("div", "hom-candidate-text");
+                text.append(el("strong", "", result.nombre),
+                  el("span", "", `${result.cudim}${result.unidad ? " · " + result.unidad : ""}${result.usado_he1 === "SI" ? " · usado en el hospital" : ""}`));
+                line.append(text, button("ghost", label, "", () => onPick(result.cudim)));
+                return line;
+              }));
+            } catch (problem) { hint.textContent = problem.message; }
+          }, 250);
+        });
+        panel.append(input, hint, results);
+        return panel;
+      }
+
+      function openDetail(row, item, focusSearch, adding) {
         let detail = detailFor(row);
+        if (detail && Boolean(adding) !== detail.classList.contains("adding")) { closeDetail(row); detail = null; }
         if (!detail) {
           rows.querySelectorAll("tr.hom-row.open").forEach(closeDetail);
           detail = el("tr", "hom-detail");
@@ -286,45 +354,36 @@
               list.append(...item.candidatos.map((candidate, index) => candidateLine(item, candidate, index)));
               left.append(list);
             } else left.append(el("p", "hom-muted", "No se encontró ningún producto parecido."));
-            const right = el("div");
-            right.append(el("h3", "", "O busque el producto correcto en el catálogo CUDIM"));
-            const input = el("input", "hom-search-input");
-            input.type = "search";
-            input.maxLength = 100;
-            input.placeholder = "Escriba parte del nombre o el código (mínimo 3 letras)";
-            const hint = el("p", "hom-muted");
-            const results = el("ul", "hom-candidates");
-            let timer = null, sequence = 0;
-            input.addEventListener("input", () => {
-              clearTimeout(timer);
-              timer = setTimeout(async () => {
-                const current = ++sequence, query = input.value.trim();
-                if (query.length < 3) { results.replaceChildren(); hint.textContent = ""; return; }
-                try {
-                  const response = await fetch(`/api/v1/homologacion/cudim?q=${encodeURIComponent(query)}`);
-                  const body = await response.json();
-                  if (current !== sequence) return;
-                  if (!response.ok) throw new Error(body.error || "No se pudo buscar.");
-                  hint.textContent = !body.results.length ? "Ningún código CUDIM contiene todas esas palabras."
-                    : body.results.length >= 20 ? "Se muestran los 20 primeros; añade palabras para afinar." : "";
-                  results.replaceChildren(...body.results.map(result => {
-                    const line = el("li", "hom-candidate");
-                    const text = el("div", "hom-candidate-text");
-                    text.append(el("strong", "", result.nombre),
-                      el("span", "", `${result.cudim}${result.unidad ? " · " + result.unidad : ""}${result.usado_he1 === "SI" ? " · usado en el hospital" : ""}`));
-                    line.append(text, button("ghost", "Elegir", "", () => decide(item, "OTRO", result.cudim)));
-                    return line;
-                  }));
-                } catch (problem) { hint.textContent = problem.message; }
-              }, 250);
-            });
-            right.append(input, hint, results);
+            const right = searchPanel(item, "O busque el producto correcto en el catálogo CUDIM", "Elegir",
+              cudim => decide(item, "OTRO", cudim));
             const noteInput = el("input", "hom-note");
             noteInput.maxLength = 300;
             noteInput.placeholder = "Comentario (opcional): se guarda junto a su respuesta";
             noteInput.setAttribute("aria-label", "Nota de la validación");
             columns.append(left, right);
             cell.append(columns, noteInput);
+          } else if (adding) {
+            detail.classList.add("adding");
+            const taken = new Set((item.decision.cudims || []).map(entry => entry.cudim));
+            cell.append(el("p", "hom-muted", `Ya tiene: ${[...taken].join(", ")}. Agregue los demás códigos CUDIM que correspondan a este artículo.`));
+            const pick = cudim => taken.has(cudim) ? showRowError(row, `El artículo ya tiene el CUDIM ${cudim}.`) : decide(item, "AGREGAR", cudim);
+            const columns = el("div", "hom-detail-columns");
+            const left = el("div");
+            left.append(el("h3", "", "Opciones parecidas que encontró la computadora"));
+            const others = item.candidatos.filter(candidate => !taken.has(candidate.cudim));
+            if (others.length) {
+              const list = el("ul", "hom-candidates");
+              list.append(...others.map(candidate => {
+                const line = el("li", "hom-candidate");
+                const text = el("div", "hom-candidate-text");
+                text.append(el("strong", "", candidate.nombre), el("span", "", `${candidate.cudim} · parecido ${candidate.puntaje} de 100`));
+                line.append(text, button("ghost", "Agregar", "", () => pick(candidate.cudim)));
+                return line;
+              }));
+              left.append(list);
+            } else left.append(el("p", "hom-muted", "No hay otras opciones parecidas: use el buscador."));
+            columns.append(left, searchPanel(item, "O busque en el catálogo CUDIM", "Agregar", pick));
+            cell.append(columns);
           }
           detail.append(cell);
           row.after(detail);
@@ -332,6 +391,8 @@
         }
         if (focusSearch) { const input = detail.querySelector(".hom-search-input"); if (input) input.focus(); }
       }
+
+      function showRowError(row, message) { row.querySelector(".hom-row-error").textContent = message; }
 
       async function decide(item, decision, cudim) {
         const row = rowFor(item.codigo_sgh);
@@ -353,8 +414,8 @@
           if (detail) detail.remove();
           const fresh = renderRow(body.item);
           row.replaceWith(fresh);
-          // Tras validar se pasa al siguiente; al reabrir, el foco se queda en la fila.
-          (decision === "REABRIR" || !next ? fresh : next).focus();
+          // Tras validar se pasa al siguiente; al reabrir o cambiar sus CUDIM, el foco se queda en la fila.
+          (["REABRIR", "AGREGAR", "QUITAR", "PRINCIPAL", "SIN_PRINCIPAL"].includes(decision) || !next ? fresh : next).focus();
           loadSummary().catch(() => {});
         } catch (problem) {
           error.textContent = problem.message;
@@ -388,6 +449,7 @@
         else if (key === "n" && pending) decide(item, "SIN_CUDIM");
         else if (key === "b" && pending) openDetail(row, item, true);
         else if (key === "r" && item && item.decision && item.can_change) decide(item, "REABRIR");
+        else if (key === "a" && item && item.decision && item.can_change && item.decision.decision !== "SIN_CUDIM") openDetail(row, item, true, true);
         else handled = false;
         if (handled) event.preventDefault();
       });

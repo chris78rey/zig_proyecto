@@ -186,16 +186,27 @@ Reglas:
   un cruce nuevo se conservan. Las de artículos que ya no vienen en el Parquet
   quedan guardadas y el resumen del Excel las cuenta aparte.
 
+Varios CUDIM por artículo: un artículo ya respondido con un código puede
+tener otros («+ Agregar otro CUDIM», acción `AGREGAR`; `QUITAR` los quita).
+Con dos o más, uno puede marcarse como principal (`PRINCIPAL` /
+`SIN_PRINCIPAL`); no es obligatorio, para que nadie elija uno al azar. El
+código de la respuesta no se quita así: se cambia con «Reabrir», que borra
+también los agregados. Solo quien respondió o el responsable los cambia, y
+todo queda en `hom_audit`. Los agregados van en `hom_extra_cudims` y el
+principal en `hom_decisions.principal`; sobreviven a un cruce nuevo.
+
 Tablas de `homologacion.sqlite3`: `hom_runs` (cruces publicados), `hom_items` y
 `hom_catalog` (cruce vigente; se sustituyen al publicar), `hom_decisions`
-(una validación por artículo) y `hom_audit`.
+(una validación por artículo), `hom_extra_cudims` (CUDIM agregados) y `hom_audit`.
 
 Excel final (`GET /api/v1/homologacion/export`):
 
 | Hoja | Contenido |
 |---|---|
 | Resumen | Datos del cruce, nota de responsabilidad y cuadre: validados + sin CUDIM + sugerencias sin validar + pendientes |
-| Propuesta ITEMS | `CUDIM_CODIGO` y `CUDIM_OBSERVACION`, **solo de artículos validados por una persona** |
+| Propuesta ITEMS | `CUDIM_CODIGO` y `CUDIM_OBSERVACION`, **solo de artículos validados por una persona**. Con varios CUDIM, `CUDIM_CODIGO` es el principal, o queda vacío si no hay principal; la observación los lista |
+| Propuesta ITEMS_CUDIM | Una fila por par artículo–CUDIM validado, con `PRINCIPAL` (SÍ / NO / SIN DEFINIR) y si viene de la respuesta o fue agregado |
+| Varios sin principal | Artículos con varios CUDIM y sin principal, para revisarlos |
 | Sugerencias sin validar | Coincidencias casi seguras (exactas o de similitud alta) que nadie confirmó; no son propuesta |
 | Sin CUDIM | Artículos que una persona marcó como sin código |
 | Pendientes | Por revisar o sin coincidencia que nadie validó |
