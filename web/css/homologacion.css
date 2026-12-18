@@ -6,6 +6,7 @@
 .hom-run{margin:8px 0 0;color:#6f8581;font-size:13px;line-height:1.5}
 .hom-export{min-height:40px;background:#eaf6ef;color:#176b55;white-space:nowrap}
 .hom-export:hover{background:#dcefe5}
+.hom-downloads{display:flex;flex-wrap:wrap;gap:8px;justify-content:flex-end}
 .hom-empty{margin:16px 0 0;padding:16px;border:1px dashed #cfdcd6;border-radius:10px;color:#5f7773;line-height:1.6}
 .hom-empty code{font-size:12px}
 .hom-progress{margin:16px 0 0}

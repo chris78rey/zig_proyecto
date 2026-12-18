@@ -17,7 +17,10 @@
             <p class="eyebrow">VALIDACIÓN HUMANA · NO MODIFICA ORACLE</p>
             <h1>Homologación SGH – CUDIM</h1>
           </div>
+          <span class="hom-downloads">
+          <button id="export-pending" class="hom-export" type="button" title="Lo que falta homologar, por sección y subsección, para saber a qué área le toca. Se arma con los datos de este momento.">Descargar pendientes por sección</button>
           <button id="export" class="hom-export" type="button" hidden title="Excel con la propuesta para SIS.ITEMS, los pendientes y la auditoría.">Descargar Excel final</button>
+          </span>
         </div>
         <p id="run-info" class="hom-run">Cargando…</p>
         <div id="empty-state" class="hom-empty" hidden>
@@ -420,17 +423,17 @@
       $("#search").addEventListener("search", () => { if (!$("#search").value && search) { search = ""; page = 1; refresh(); } });
       $("#previous").addEventListener("click", () => { page -= 1; refresh(true); });
       $("#next").addEventListener("click", () => { page += 1; refresh(true); });
-      $("#export").addEventListener("click", async () => {
-        const control = $("#export"), label = control.textContent;
+      async function downloadWorkbook(control, endpoint, filename) {
+        const label = control.textContent;
         control.disabled = true;
         control.textContent = "Preparando Excel…";
         try {
-          const response = await fetch("/api/v1/homologacion/export");
+          const response = await fetch(endpoint);
           if (!response.ok) throw new Error((await response.json()).error || "No se pudo generar el Excel.");
           const url = URL.createObjectURL(await response.blob());
           const link = document.createElement("a");
           link.href = url;
-          link.download = `HOMOLOGACION_CUDIM_VALIDADA_${new Date().toISOString().slice(0, 10)}.xlsx`;
+          link.download = `${filename}_${new Date().toISOString().slice(0, 10)}.xlsx`;
           document.body.append(link);
           link.click();
           link.remove();
@@ -439,7 +442,11 @@
           control.textContent = label;
           control.disabled = false;
         }
-      });
+      }
+      $("#export").addEventListener("click", () =>
+        downloadWorkbook($("#export"), "/api/v1/homologacion/export", "HOMOLOGACION_CUDIM_VALIDADA"));
+      $("#export-pending").addEventListener("click", () =>
+        downloadWorkbook($("#export-pending"), "/api/v1/homologacion/pendientes-por-seccion", "HOMOLOGACION_PENDIENTES_POR_SECCION"));
       $("#logout-button").addEventListener("click", async () => {
         const response = await fetch("/api/v1/logout", { method: "POST" });
         if (response.ok) location.replace("/login"); else showFeedback("No se pudo cerrar la sesión.");
