@@ -19,6 +19,9 @@ import unicodedata
 from collections import Counter, defaultdict
 from pathlib import Path
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from item_rules import DONATION_RULE, is_donation  # noqa: E402
+
 ROOT = Path(__file__).resolve().parents[1]
 
 # --- Contrato del Excel de entrada -----------------------------------------
@@ -258,6 +261,19 @@ def load_items(path):
     return items
 
 
+DONATION_SOURCE = "Regla de donación"
+
+
+def add_donation_exclusions(items, excluded):
+    """Añade a las exclusiones los artículos de donación que no estén ya en la
+    hoja excluir_sgh. No se cruzan con CUDIM."""
+    listed = {record["codigo_sgh"] for record in excluded}
+    added = [{"codigo_sgh": sgh_code(item), "descripcion": item.get("DESCRIPCION"), "fuente": DONATION_SOURCE,
+              "accion_sugerida": f"No homologar: {DONATION_RULE}."}
+             for item in items if is_donation(item.get("DESCRIPCION")) and sgh_code(item) not in listed]
+    return [*excluded, *added]
+
+
 # --- Cruce ------------------------------------------------------------------
 
 def decide(text, numbers, scored, catalog_texts, catalog_numbers, exact_names, exact_synonyms,
@@ -425,6 +441,7 @@ def build_report(items, catalog, excluded, items_path, input_path,
     unused_rows.sort(key=lambda row: (str(row[5] or "").upper() != "SI", -(row[-1] or 0), row[0]))
 
     excluded_rows, excluded_present = [], 0
+    donations = sum(1 for record in excluded if record.get("fuente") == DONATION_SOURCE)
     for record in excluded:
         item = by_code.get(record["codigo_sgh"])
         excluded_present += item is not None
@@ -451,7 +468,7 @@ def build_report(items, catalog, excluded, items_path, input_path,
         [None, None],
         ["CUADRE DE ARTÍCULOS SGH", None],
         ["Artículos leídos del Parquet", len(items)],
-        ["  Excluidos por la hoja excluir_sgh", excluded_present],
+        ["  Excluidos (hoja excluir_sgh y regla de donación)", excluded_present],
         ["  Homologados automáticamente (sugerencia sin validar)", matched],
         *([f"    · {method}", methods[method]] for method in MATCHED_METHODS),
         [f"  Por revisar ({METHOD_REVIEW})", methods[METHOD_REVIEW]],
@@ -467,7 +484,8 @@ def build_report(items, catalog, excluded, items_path, input_path,
         ["Códigos CUDIM propuestos para más de un artículo", len({row[0] for row in repeated_rows})],
         [None, None],
         ["EXCLUSIONES", None],
-        ["Códigos en excluir_sgh", len(excluded)],
+        ["Códigos en excluir_sgh", len(excluded) - donations],
+        [f"Artículos de donación excluidos por regla ({DONATION_RULE})", donations],
         ["  Presentes en el Parquet (excluidos del cruce)", excluded_present],
         ["  No están en el Parquet (otro tipo o artículo nuevo)", len(excluded) - excluded_present],
         [None, None],
@@ -489,7 +507,7 @@ def build_report(items, catalog, excluded, items_path, input_path,
          ["CUDIM", "NOMBRE_GENERICO", *(name.upper() for name in catalog_extra), "SGH_MAS_PARECIDO", "DESCRIPCION_SGH", "PUNTAJE"], unused_rows),
         ("CUDIM repetidos", "Códigos CUDIM propuestos para más de un artículo SGH: posibles duplicados en el SGH.",
          ["CUDIM", "NOMBRE_GENERICO", "ARTICULOS", "CODIGO_SGH", "DESCRIPCION_SGH", "METODO", "PUNTAJE"], repeated_rows),
-        ("Excluidos", "Códigos de la hoja excluir_sgh. No se cruzan.",
+        ("Excluidos", "Códigos de la hoja excluir_sgh y artículos de donación. No se cruzan.",
          ["CODIGO_SGH", "DESCRIPCION_ENTRADA", "FUENTE", "ACCION_SUGERIDA", "EN_PARQUET", "DESCRIPCION_SGH"], excluded_rows),
         ("Sugerencias ITEMS", "Sugerencias automáticas SIN VALIDAR para dos campos nuevos de SIS.ITEMS. La propuesta final sale de la "
                               "validación en la web (/homologacion); no se aplicó nada en Oracle.",
@@ -594,6 +612,7 @@ def main(argv=None):
         if not 0 < args.umbral_revisar <= args.umbral_alta <= 100:
             parser.error("los umbrales deben cumplir 0 < revisar <= alta <= 100")
         items = load_items(args.items)
+        excluded = add_donation_exclusions(items, excluded)
         sheets, totals = build_report(items, catalog, excluded, args.items, args.entrada, args.umbral_revisar, args.umbral_alta)
         output = Path(args.salida) if args.salida else ROOT / "output" / "homologacion-cudim" / f"homologacion_cudim_{time.strftime('%Y%m%d_%H%M')}.xlsx"
         write_workbook(output, sheets)

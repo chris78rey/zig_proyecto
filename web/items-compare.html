@@ -81,7 +81,7 @@
             <div class="assignment-downloads">
               <a id="merge-plan-template" class="download-link" download>Descargar reporte de empates</a>
               <button id="pending-report" type="button" class="download-link transactions-refresh" title="Excel con los grupos que aún tienen artículos sin decidir: resumen por sección, grupos y artículos pendientes.">Descargar grupos pendientes</button>
-              <button id="inactive-report" type="button" class="download-link transactions-refresh" title="Excel con los artículos que no entraron en la comparación: sin movimientos o sin movimientos desde el 1 de enero de hace tres años. No modifica Oracle.">Descargar artículos inactivos</button>
+              <button id="inactive-report" type="button" class="download-link transactions-refresh" title="Excel con los artículos que no entraron en la comparación: los de donación y los que no tienen movimientos desde el 1 de enero de hace tres años. No modifica Oracle.">Descargar artículos fuera de la comparación</button>
               <button id="blocking-report"type="button" class="download-link transactions-refresh" title="Excel con los artículos de todo el tipo sin transacciones, con precio o costo en 0, sin movimiento reciente o con stock sin transacciones. No modifica Oracle.">Descargar candidatos a bloqueo</button>
               <button id="transactions-refresh" type="button" class="download-link transactions-refresh" title="Cuenta en SIS.TRANSACCIONES los movimientos de cada artículo de la comparación y guarda los valores de este momento. No modifica Oracle.">Consultar transacciones</button>
             </div>
@@ -1071,7 +1071,7 @@
       const pendingReport = document.querySelector("#pending-report");
       pendingReport.addEventListener("click", () => downloadReport(pendingReport, `/api/v1/items/compare/${currentJobId}/pending-groups`, `SIS_ITEMS_GRUPOS_PENDIENTES_${currentJobId}.xlsx`));
       const inactiveReport = document.querySelector("#inactive-report");
-      inactiveReport.addEventListener("click", () => downloadReport(inactiveReport, `/api/v1/items/compare/${currentJobId}/inactive-items`, `SIS_ITEMS_ARTICULOS_INACTIVOS_${currentJobId}.xlsx`));
+      inactiveReport.addEventListener("click", () => downloadReport(inactiveReport, `/api/v1/items/compare/${currentJobId}/inactive-items`, `SIS_ITEMS_FUERA_DE_COMPARACION_${currentJobId}.xlsx`));
       const blockingReport = document.querySelector("#blocking-report");
       blockingReport.addEventListener("click", async () => {
         if (!currentJobId) return;
@@ -1132,7 +1132,11 @@
       function activitySummary(run) {
         if (!run.activity_cutoff) return "";
         const cutoff = run.activity_cutoff.split("-").reverse().join("/");
-        return ` · ${number(run.compared_count || 0)} comparados · ${number(run.excluded_count || 0)} fuera por no tener movimientos desde el ${cutoff}${canDeleteRuns ? " (ver «Descargar artículos inactivos»)" : ""}`;
+        const donations = run.donation_count ?? 0;
+        const inactive = (run.excluded_count || 0) - donations;
+        const parts = [`${number(run.compared_count || 0)} comparados`, `${number(inactive)} fuera por no tener movimientos desde el ${cutoff}`];
+        if (run.donation_count != null) parts.push(`${number(donations)} de donación fuera`);
+        return ` · ${parts.join(" · ")}${canDeleteRuns ? " (ver «Descargar artículos fuera de la comparación»)" : ""}`;
       }
 
       const finishComparison = () => { comparisonRunning = false; compareButton.disabled = !typeSelect.value; };

@@ -148,6 +148,15 @@ antes de AAAA»), con sección, stock, precio, costo, transacciones, última fec
 y un aviso cuando el artículo tiene stock, para revisar el saldo antes de
 bloquearlo. Las comparaciones anteriores a este cambio no tienen el listado.
 
+Tampoco se comparan los artículos de donación, tengan o no movimientos: los que
+tienen en la descripción una palabra que empieza por «DONAC», sin distinguir
+mayúsculas ni tildes (`scripts/item_rules.py`; no cuentan POVIDONA, DONANTE ni
+ORTODONCIA). Se separan antes de mirar la actividad y salen en la hoja
+«Donaciones» del mismo Excel, que ahora se llama «Descargar artículos fuera de
+la comparación». El reporte de candidatos a bloqueo no los evalúa y lo indica
+en su resumen. La regla y su consulta están en
+`docs/informes/regla-articulos-donacion.md`.
+
 Cada tarjeta de artículo lleva una marca con los mismos criterios del reporte
 de candidatos a bloqueo: «Candidato fuerte a bloquear» (sin transacciones y con
 precio o costo en 0), «Candidato a bloquear» (sin transacciones), «Candidato a
