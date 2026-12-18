@@ -156,8 +156,9 @@ bloquearlo. Las comparaciones anteriores a este cambio no tienen el listado.
 
 Tampoco se comparan los artículos de donación, tengan o no movimientos: los que
 tienen en la descripción una palabra que empieza por «DONAC», sin distinguir
-mayúsculas ni tildes (`scripts/item_rules.py`; no cuentan POVIDONA, DONANTE ni
-ORTODONCIA). Se separan antes de mirar la actividad y salen en la hoja
+mayúsculas ni tildes, o cuya descripción termina en «(D)», la marca del SGH para
+las donaciones (`scripts/item_rules.py`; no cuentan POVIDONA, DONANTE,
+ORTODONCIA ni `DIMERO-D`). Se separan antes de mirar la actividad y salen en la hoja
 «Donaciones» del mismo Excel, que ahora se llama «Descargar artículos fuera de
 la comparación». El reporte de candidatos a bloqueo no los evalúa y lo indica
 en su resumen. La regla y su consulta están en

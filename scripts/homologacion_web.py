@@ -443,7 +443,7 @@ def pending_by_section_workbook(generated_by, section_names, empate_groups, empa
         ["Artículos parecidos", f"Según {empate_label}. De cada grupo sale un solo artículo de referencia; si ya se eligió un maestro, "
                                 "sale el maestro, y si el maestro ya está homologado no sale ninguno. La columna «PARECIDOS NO LISTADOS» "
                                 "dice cuántos hay detrás de cada fila. Los marcados «No empatar» salen cada uno por su lado."],
-        ["Donación", "Marcados con la regla de donación (una palabra que empieza por «DONAC»). El cruce puede ser anterior a esa regla."],
+        ["Donación", "Marcados con la regla de donación (una palabra que empieza por «DONAC» o «(D)» al final). El cruce puede ser anterior a esa regla."],
         ["Oracle", "Solo se leyeron los nombres de secciones y subsecciones. No se modificó nada."],
     ]
     if not sections:
