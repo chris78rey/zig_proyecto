@@ -20,6 +20,12 @@ revisión permite crear varios subgrupos dentro de un grupo o marcar artículos
 como «No empatar». Las decisiones y su auditoría quedan en
 `output/items-review/review.sqlite3`; Oracle no se modifica.
 
+La ayuda para usuarios está en `/ayuda` (`web/ayuda.html`, `web/css/ayuda.css`, capturas en
+`web/img/ayuda/`), enlazada como «Ayuda / manual» desde la revisión y la homologación. Las
+capturas se tomaron en una copia de la aplicación con copias de las bases SQLite, así que
+ninguna decisión que muestran está en la base real; si cambia la interfaz, hay que
+volver a tomarlas igual.
+
 El servidor muestra `/login` para las páginas y APIs protegidas. El formulario
 valida usuario y contraseña con Oracle. La cookie de sesión es `HttpOnly`, la
 sesión y credenciales viven solo en memoria del servidor, y SQLite conserva las

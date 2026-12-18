@@ -1999,6 +1999,8 @@ class Handler(BaseHTTPRequestHandler):
             path = "/items-compare.html"
         elif path in ("/homologacion", "/homologacion.html"):
             path = "/homologacion.html"
+        elif path in ("/ayuda", "/ayuda.html"):
+            path = "/ayuda.html"
         elif path in ("/probe", "/probe.html", "/items", "/items.html", "/index.html"):
             self.send_response(302)
             self.send_header("Location", "/items/compare")
