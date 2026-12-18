@@ -4,7 +4,8 @@ Contrato para `src/web` y la interfaz. JSON UTF-8; todas las rutas se sirven
 desde el mismo origen local. El servidor escucha en `127.0.0.1` por defecto.
 El acceso desde la LAN es opcional, solo por HTTPS y restringido a la red
 indicada: requiere `WEB_LAN_HOST`, `WEB_LAN_CIDR`, `WEB_TLS_CERT` y
-`WEB_TLS_KEY` (ver `.env.example`). Con `WEB_LAN_INSECURE_HTTP=1` y sin
+`WEB_TLS_KEY` (ver `.env.example`). `WEB_LAN_CIDR=privadas` acepta
+cualquier dirección privada (10/8, 172.16/12, 192.168/16) en lugar de una sola red. Con `WEB_LAN_INSECURE_HTTP=1` y sin
 certificado se sirve por HTTP sin cifrar. El login limita los intentos fallidos por
 IP y por usuario y los registra sin la contraseña.
 No habilitar CORS general. Los nombres Oracle se validan como identificadores y
