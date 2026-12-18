@@ -153,3 +153,4 @@ Rutas de `/homologacion`. Exigen sesión, no usan Oracle y solo leen y escriben
 | `GET /api/v1/homologacion/cudim?q=` | Hasta 20 códigos CUDIM que contienen todas las palabras (mínimo 3 letras) |
 | `POST /api/v1/homologacion/decisions` | `{"codigo_sgh","decision","cudim"?,"nota"?}` con `decision` = `ACEPTAR`, `OTRO`, `SIN_CUDIM` o `REABRIR`. 409 si la validación es de otra persona y quien llama no es el responsable |
 | `GET /api/v1/homologacion/export` | Excel final. Solo el responsable (403 al resto) |
+| `GET /api/v1/homologacion/pendientes-por-seccion` | Excel de lo que falta homologar por sección y subsección, un artículo por grupo de parecidos. Cualquier usuario con sesión; lee nombres de secciones en Oracle |

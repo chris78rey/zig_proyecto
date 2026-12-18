@@ -1203,6 +1203,30 @@ def attach_group_decisions(run_id, groups):
         group["audit_history"] = histories.get(group["id"], [])
 
 
+def latest_empate_groups():
+    """Grupos de artículos parecidos de la comparación más reciente de cada tipo,
+    en el formato de `homologacion_web.representatives`. Solo lee."""
+    with sqlite3.connect(ITEM_REVIEW_DB) as db:
+        runs = db.execute("SELECT id, tipo, MAX(created_at) FROM comparison_runs WHERE state='completed' GROUP BY tipo ORDER BY tipo").fetchall()
+    result, labels = [], []
+    for run_id, tipo, created_at in runs:
+        run = load_comparison_run(run_id)
+        if run is None:
+            continue
+        groups = build_comparison_groups(run_id, run["results"], run.get("auto_same_threshold", 94))
+        attach_group_decisions(run_id, groups)
+        key = lambda pk: homologacion_web.item_key(pk.get("TIPO"), pk.get("SBS_SCC_CODIGO"), pk.get("SBS_CODIGO"), pk.get("CODIGO"))
+        for group in groups:
+            for subgroup in group["subgroups"]:
+                master = key(subgroup["canonical_pk"]) if subgroup.get("canonical_pk") else None
+                result.append((master, [key(pk) for pk in json.loads(subgroup["members_json"])]))
+            if len(group["pending_keys"]) > 1:
+                result.append((None, [key(pk) for pk in group["pending_keys"]]))
+        labels.append(f"Tipo {tipo} del {created_at[8:10]}/{created_at[5:7]}/{created_at[:4]} ({run_id[:8]})")
+    label = "la comparación de empates más reciente: " + ", ".join(labels) if labels else "ninguna comparación de empates (no hay)"
+    return result, label
+
+
 def merge_plan_action(transactions, stock, uso):
     """Sugerencia para la futura actualización de un artículo origen."""
     if stock:
@@ -2042,6 +2066,21 @@ class Handler(BaseHTTPRequestHandler):
             self.send_json(200, homologacion_web.list_items(state, query.get("q", [""])[0], page, username, is_admin))
         elif path == "/api/v1/homologacion/cudim":
             self.send_json(200, {"results": homologacion_web.search_catalog(query.get("q", [""])[0])})
+        elif path == "/api/v1/homologacion/pendientes-por-seccion":
+            # Para repartir el trabajo: cualquier usuario con sesión puede descargarlo.
+            groups, label = latest_empate_groups()
+            contents = homologacion_web.pending_by_section_workbook(username, load_section_names(), groups, label)
+            if contents is None:
+                self.send_json(404, {"error": "Todavía no hay una homologación publicada."})
+                return
+            self.send_response(200)
+            self.send_header("Content-Type", "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")
+            self.send_header("Content-Disposition", "attachment; filename=HOMOLOGACION_PENDIENTES_POR_SECCION.xlsx")
+            self.send_header("Content-Length", str(len(contents)))
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("X-Content-Type-Options", "nosniff")
+            self.end_headers()
+            self.wfile.write(contents)
         elif path == "/api/v1/homologacion/export":
             if not is_admin:
                 self.send_json(403, {"error": "Solo la cuenta responsable puede descargar el Excel final."})

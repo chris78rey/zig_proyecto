@@ -201,6 +201,25 @@ Excel final (`GET /api/v1/homologacion/export`):
 | Pendientes | Por revisar o sin coincidencia que nadie validó |
 | Auditoria | Todas las acciones, en orden |
 
+Pendientes por sección (`GET /api/v1/homologacion/pendientes-por-seccion`,
+botón «Descargar pendientes por sección», cualquier usuario con sesión): lo que
+nadie ha respondido, para repartir el trabajo por área. Se arma al pedirlo.
+
+| Hoja | Contenido |
+|---|---|
+| Resumen | Cruce, cuántos pendientes, cuántos parecidos no se listan y las reglas |
+| Por subsección | Total del cruce, pendientes, por revisar, sin coincidencia, automáticos sin confirmar y de donación |
+| Por sección | Lo mismo por sección, con más pendientes primero |
+| Detalle pendientes | Un artículo por fila con sección, subsección, CUDIM propuesto, donación y «PARECIDOS NO LISTADOS» |
+
+Los nombres de sección y subsección se leen de `SIS.SECCIONES` y
+`SIS.SUBSECCIONES` con la cuenta de quien descarga (si Oracle no responde,
+salen solo los códigos). Los grupos de artículos parecidos salen de la
+comparación de empates completada más reciente de cada tipo: de cada grupo sin
+decidir queda un solo artículo (el de código más bajo); de un subgrupo ya unido
+queda el maestro, y ninguno si el maestro ya está homologado. Los marcados
+«No empatar» salen cada uno por su lado.
+
 La observación de un artículo validado usa el método `REVISION_MANUAL`:
 
 > Homologado con CUDIM por REVISION_MANUAL: validado por ANA_PEREZ el
@@ -209,7 +228,7 @@ La observación de un artículo validado usa el método `REVISION_MANUAL`:
 
 API (todas exigen sesión; ver `docs/architecture/http-api.md`):
 `GET /api/v1/homologacion/summary`, `GET …/items?estado=&q=&page=`,
-`GET …/cudim?q=`, `POST …/decisions`, `GET …/export`.
+`GET …/cudim?q=`, `POST …/decisions`, `GET …/export`, `GET …/pendientes-por-seccion`.
 
 ## Primera ejecución (8 de diciembre de 2026)
 

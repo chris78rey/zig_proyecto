@@ -138,5 +138,33 @@ class HomologationWebTest(unittest.TestCase):
         self.assertEqual(workbook["Auditoria"].max_row, 3)
 
 
+    def test_pending_by_section_keeps_one_item_per_group(self):
+        key = lambda code: hw.item_key("I", "1", "1", code)
+        names = {"sections": {"1": "INSUMOS MEDICOS COMUNES"}, "subsections": {("1", "1"): "INTUBACION"}}
+        groups = [(None, [key("2"), key("3"), key("9")])]   # «9» no está en el cruce
+        workbook = openpyxl.load_workbook(BytesIO(hw.pending_by_section_workbook("ana", names, groups, "una prueba", self.db)))
+        self.assertEqual(workbook.sheetnames, ["Resumen", "Por subsección", "Por sección", "Detalle pendientes"])
+        detail = list(workbook["Detalle pendientes"].iter_rows(min_row=3, values_only=True))
+        self.assertEqual([(row[4], row[12]) for row in detail], [(EXACT, None), (REVIEW, 2)])
+        self.assertEqual(detail[0][1:4], ("INSUMOS MEDICOS COMUNES", "01", "INTUBACION"))
+        (subsection,) = workbook["Por subsección"].iter_rows(min_row=3, values_only=True)
+        self.assertEqual(subsection[4:9], (3, 2, 1, 0, 1))
+        summary = {row[0]: row[1] for row in workbook["Resumen"].iter_rows(min_row=2, values_only=True)}
+        self.assertEqual((summary["Pendientes (sin respuesta en la web)"], summary["  Parecidos no listados"]), (3, 1))
+        self.assertNotIn("Aviso", summary)
+
+    def test_pending_group_with_homologated_master_is_left_out(self):
+        key = lambda code: hw.item_key("I", "01", "01", code)
+        self.decide(EXACT, hw.DECISION_ACCEPT, user="ana")
+        hidden, behind = hw.representatives({key("2"): REVIEW, key("3"): NONE}, [(key("1"), [key("1"), key("2")])])
+        self.assertEqual((hidden, behind), ({REVIEW}, {}))
+        hidden, behind = hw.representatives({key("1"): EXACT, key("2"): REVIEW}, [(key("1"), [key("1"), key("2")])])
+        self.assertEqual((hidden, behind), ({REVIEW}, {EXACT: 1}))
+        workbook = openpyxl.load_workbook(BytesIO(hw.pending_by_section_workbook("ana", {}, [], "ninguna", self.db)))
+        summary = {row[0]: row[1] for row in workbook["Resumen"].iter_rows(min_row=2, values_only=True)}
+        self.assertIn("Aviso", summary)
+        self.assertEqual(workbook["Detalle pendientes"].max_row, 4)
+        self.assertIsNone(hw.pending_by_section_workbook("ana", {}, [], "", self.db.with_name("otra.sqlite3")))
+
 if __name__ == "__main__":
     unittest.main()

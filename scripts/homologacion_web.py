@@ -340,3 +340,124 @@ def export_workbook(generated_by, db_path=None):
     buffer = BytesIO()
     hc.write_workbook(buffer, sheets)
     return buffer.getvalue()
+
+
+STATE_LABELS = {hc.METHOD_REVIEW: "Por revisar", hc.METHOD_NONE: "Sin coincidencia"}
+STATE_AUTOMATIC = "Automático (confirmar)"
+
+
+def item_key(tipo, scc, sbs, codigo):
+    """Clave comparable entre SIS.ITEMS y el cruce: «01» y «1» son la misma sección."""
+    def clean(value):
+        text = str(value if value is not None else "").strip()
+        return str(int(text)) if text.isdigit() else text.upper()
+    return clean(tipo), clean(scc), clean(sbs), clean(codigo)
+
+
+def representatives(pending, empate_groups):
+    """De cada grupo de artículos parecidos deja uno solo entre los pendientes.
+
+    `pending` es {clave: codigo_sgh}. `empate_groups` es una lista de
+    (maestro o None, [claves]): un subgrupo ya unido trae su maestro; un grupo
+    sin decidir trae None. Devuelve (códigos a ocultar, {código que queda:
+    cuántos parecidos tiene detrás})."""
+    hidden, behind = set(), {}
+    for master, members in empate_groups:
+        order = ([master] if master else []) + [key for key in members if key != master]
+        present = [key for key in order if key in pending]
+        if not present:
+            continue
+        # Si el maestro ya está homologado, los demás se van a eliminar: no hace falta listarlos.
+        keep = None if master and master not in pending else present[0]
+        hidden.update(pending[key] for key in present if key != keep)
+        if keep:
+            behind[pending[keep]] = len(members) - 1
+    return hidden, behind
+
+
+def pending_by_section_workbook(generated_by, section_names, empate_groups, empate_label, db_path=None):
+    """Excel de lo que falta homologar, por sección y subsección, para repartir el trabajo.
+
+    `section_names` trae los nombres de SIS.SECCIONES y SIS.SUBSECCIONES;
+    `empate_groups`, los grupos de la comparación de empates (ver `representatives`).
+    Solo lee. Devuelve bytes o None si no hay cruce publicado."""
+    from item_rules import is_donation
+
+    db = connect(db_path)
+    try:
+        run = current_run(db)
+        if not run:
+            return None
+        rows = db.execute("SELECT i.codigo_sgh, i.tipo, i.scc, i.sbs, i.codigo, i.descripcion, i.unidad, i.metodo, i.cudim, i.puntaje "
+                          "FROM hom_items i LEFT JOIN hom_decisions d USING (codigo_sgh) WHERE d.codigo_sgh IS NULL "
+                          "ORDER BY i.scc, i.sbs, i.codigo_sgh").fetchall()
+        totals = {}
+        for scc, sbs, count in db.execute("SELECT scc, sbs, COUNT(*) FROM hom_items GROUP BY scc, sbs"):
+            key = item_key("", scc, sbs, "")[1:3]
+            totals[key] = totals.get(key, 0) + count
+        names = dict(db.execute("SELECT cudim, nombre FROM hom_catalog"))
+    finally:
+        db.close()
+
+    sections = {item_key("", code, "", "")[1]: name for code, name in section_names.get("sections", {}).items()}
+    subsections = {item_key("", scc, sbs, "")[1:3]: name for (scc, sbs), name in section_names.get("subsections", {}).items()}
+    pending = {item_key(row["tipo"], row["scc"], row["sbs"], row["codigo"]): row["codigo_sgh"] for row in rows}
+    hidden, behind = representatives(pending, empate_groups)
+
+    detail, by_subsection = [], {}
+    for row in rows:
+        if row["codigo_sgh"] in hidden:
+            continue
+        scc, sbs = item_key("", row["scc"], row["sbs"], "")[1:3]
+        state = STATE_LABELS.get(row["metodo"], STATE_AUTOMATIC)
+        proposed = row["metodo"] != hc.METHOD_NONE
+        donation = "SÍ" if is_donation(row["descripcion"]) else ""
+        detail.append([row["scc"], sections.get(scc, ""), row["sbs"], subsections.get((scc, sbs), ""), row["codigo_sgh"],
+                       row["descripcion"], row["unidad"], state, row["cudim"] if proposed else None,
+                       names.get(row["cudim"]) if proposed else None, row["puntaje"] if proposed else None,
+                       donation, behind.get(row["codigo_sgh"])])
+        entry = by_subsection.setdefault((scc, sbs), [row["scc"], sections.get(scc, ""), row["sbs"], subsections.get((scc, sbs), ""),
+                                                     totals.get((scc, sbs), 0), 0, 0, 0, 0, 0])
+        entry[5] += 1
+        entry[{"Por revisar": 6, "Sin coincidencia": 7}.get(state, 8)] += 1
+        entry[9] += bool(donation)
+    subsection_rows = list(by_subsection.values())
+    by_section = {}
+    for entry in subsection_rows:
+        section = by_section.setdefault(entry[0], [entry[0], entry[1], 0, 0, 0, 0, 0, 0])
+        for index in range(6):
+            section[2 + index] += entry[4 + index]
+    section_rows = sorted(by_section.values(), key=lambda entry: -entry[3])
+    counts = ["PENDIENTES", "POR REVISAR", "SIN COINCIDENCIA", "AUTOMÁTICO (CONFIRMAR)", "DE DONACIÓN"]
+    notes = [
+        ["Generado el", now_utc()], ["Generado por", generated_by],
+        ["Cruce publicado el", run["published_at"]], ["Artículos del cruce al", run["items_date"]],
+        ["Artículos del cruce", sum(totals.values())],
+        ["Pendientes (sin respuesta en la web)", len(rows)],
+        ["  Parecidos no listados", len(hidden)],
+        ["  Filas del detalle", len(detail)],
+        [None, None],
+        ["Para qué sirve", "La sección y la subsección indican qué área conoce el artículo y puede homologarlo."],
+        ["Pendiente", "Artículo que nadie ha respondido en la web. «Automático (confirmar)»: la herramienta propuso un CUDIM "
+                      "casi seguro y falta que una persona lo confirme."],
+        ["Artículos parecidos", f"Según {empate_label}. De cada grupo sale un solo artículo de referencia; si ya se eligió un maestro, "
+                                "sale el maestro, y si el maestro ya está homologado no sale ninguno. La columna «PARECIDOS NO LISTADOS» "
+                                "dice cuántos hay detrás de cada fila. Los marcados «No empatar» salen cada uno por su lado."],
+        ["Donación", "Marcados con la regla de donación (una palabra que empieza por «DONAC»). El cruce puede ser anterior a esa regla."],
+        ["Oracle", "Solo se leyeron los nombres de secciones y subsecciones. No se modificó nada."],
+    ]
+    if not sections:
+        notes.append(["Aviso", "No se pudieron leer los nombres de las secciones en Oracle; solo salen los códigos."])
+    sheets = [
+        ("Resumen", None, ["Concepto", "Valor"], notes),
+        ("Por subsección", "Lo que falta homologar en cada subsección.",
+         ["SECCIÓN", "NOMBRE SECCIÓN", "SUBSECCIÓN", "NOMBRE SUBSECCIÓN", "TOTAL ARTÍCULOS", *counts], subsection_rows),
+        ("Por sección", "Las secciones con más pendientes primero.",
+         ["SECCIÓN", "NOMBRE SECCIÓN", "TOTAL ARTÍCULOS", *counts], section_rows),
+        ("Detalle pendientes", "Un artículo por fila. Filtre por sección o subsección para ver lo de cada área.",
+         ["SECCIÓN", "NOMBRE SECCIÓN", "SUBSECCIÓN", "NOMBRE SUBSECCIÓN", "CÓDIGO SGH", "DESCRIPCIÓN", "UNIDAD", "ESTADO",
+          "CUDIM PROPUESTO", "NOMBRE CUDIM PROPUESTO", "PUNTAJE", "DONACIÓN", "PARECIDOS NO LISTADOS"], detail),
+    ]
+    buffer = BytesIO()
+    hc.write_workbook(buffer, sheets)
+    return buffer.getvalue()
