@@ -51,7 +51,8 @@ class HomologationWebTest(unittest.TestCase):
         self.assertIsNone(hw.export_workbook("admin", self.db.with_name("otra.sqlite3")))
 
     def test_publish_classifies_items_and_leaves_out_excluded(self):
-        self.assertEqual(self.counts(), {"por_revisar": 1, "sin_coincidencia": 1, "automaticos": 1, "validados": 0, "todos": 3})
+        self.assertEqual(self.counts(), {"por_revisar": 1, "sin_coincidencia": 1, "automaticos": 1, "validados": 0, "por_archivo": 0,
+                                         "todos": 3})
         run = hw.summary(self.db)["run"]
         self.assertEqual((run["items_total"], run["excluded"], run["crossed"], run["catalog_total"]), (4, 1, 3, len(CATALOG)))
         listing = hw.list_items("por_revisar", "", 1, "ana", False, self.db)
@@ -105,11 +106,21 @@ class HomologationWebTest(unittest.TestCase):
         self.assertEqual(audit, [("ACEPTAR", "20-010-001", None, None, "ana"), ("OTRO", "70-001-001", "ACEPTAR", "20-010-001", "ana"),
                                  ("REABRIR", None, "OTRO", "70-001-001", "admin")])
 
+    def test_file_loaded_answers_have_their_own_tab(self):
+        self.decide(REVIEW, hw.DECISION_ACCEPT)
+        self.decide(NONE, hw.DECISION_NONE, user=hw.FILE_LOAD_USER)
+        counts = self.counts()
+        self.assertEqual((counts["validados"], counts["por_archivo"]), (2, 1))
+        listing = hw.list_items("por_archivo", "", 1, "ana", False, self.db)
+        self.assertEqual([item["codigo_sgh"] for item in listing["items"]], [NONE])
+        self.assertFalse(listing["items"][0]["can_change"])   # solo el administrador las cambia
+
     def test_decisions_survive_a_new_publication(self):
         self.decide(REVIEW, hw.DECISION_ACCEPT)
         self.decide(NONE, hw.DECISION_NONE)
         self.publish(ITEMS[:2])   # el artículo 3 ya no viene en el Parquet nuevo
-        self.assertEqual(self.counts(), {"por_revisar": 0, "sin_coincidencia": 0, "automaticos": 1, "validados": 1, "todos": 2})
+        self.assertEqual(self.counts(), {"por_revisar": 0, "sin_coincidencia": 0, "automaticos": 1, "validados": 1, "por_archivo": 0,
+                                         "todos": 2})
         workbook = openpyxl.load_workbook(BytesIO(hw.export_workbook("admin", self.db)))
         summary = {row[0]: row[1] for row in workbook["Resumen"].iter_rows(min_row=2, values_only=True)}
         self.assertEqual(summary["Validaciones de artículos que ya no están en el cruce"], 1)
