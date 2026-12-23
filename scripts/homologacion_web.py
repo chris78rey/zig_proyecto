@@ -36,6 +36,8 @@ ACTION_PRINCIPAL = "PRINCIPAL"   # marca cuál de sus CUDIM es el principal
 ACTION_NO_PRINCIPAL = "SIN_PRINCIPAL"
 CUDIM_ACTIONS = (ACTION_ADD, ACTION_REMOVE, ACTION_PRINCIPAL, ACTION_NO_PRINCIPAL)
 METHOD_MANUAL = "REVISION_MANUAL"
+# Autor de las respuestas cargadas en bloque desde un Excel ya homologado: nadie las validó en pantalla.
+FILE_LOAD_USER = "CARGA_EXCEL"
 RESPONSIBILITY_NOTE = ("Las coincidencias fueron sugeridas automáticamente por similitud de nombres y validadas por el personal "
                        "técnico indicado en cada fila. La propuesta solo incluye artículos validados por una persona.")
 
@@ -45,6 +47,7 @@ STATES = {
     "sin_coincidencia": ("d.codigo_sgh IS NULL AND i.metodo = ?", (hc.METHOD_NONE,)),
     "automaticos": (f"d.codigo_sgh IS NULL AND i.metodo IN ({','.join('?' * len(hc.MATCHED_METHODS))})", hc.MATCHED_METHODS),
     "validados": ("d.codigo_sgh IS NOT NULL", ()),
+    "por_archivo": ("d.decided_by = ?", (FILE_LOAD_USER,)),   # parte de «validados»
     "todos": ("1=1", ()),
 }
 

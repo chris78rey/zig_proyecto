@@ -148,9 +148,12 @@ Flujo:
 
 1. El responsable publica el cruce con `--publicar` (paso 4 de arriba).
 2. Cada persona abre `/homologacion`. Las pestañas separan los artículos:
-   «Por revisar», «Sin coincidencia», «Automáticos sin validar», «Validados» y
-   «Todos», del puntaje más alto al más bajo, con buscador por descripción,
-   código SGH o código CUDIM.
+   «Por revisar», «Sin coincidencia», «Automáticos sin validar», «Validados»,
+   «Cargados por archivo» y «Todos», del puntaje más alto al más bajo, con
+   buscador por descripción, código SGH o código CUDIM. «Cargados por archivo»
+   es la parte de «Validados» cuyo autor es `CARGA_EXCEL`
+   (`FILE_LOAD_USER`): respuestas cargadas en bloque desde un Excel ya
+   homologado, que nadie validó en pantalla.
    La vista es una hoja tipo Excel: una fila por artículo, cabecera fija y 50
    filas por página. Se puede trabajar solo con el teclado: `↑` `↓` moverse,
    `S` aceptar la propuesta, `2` / `3` elegir otro candidato, `B` buscar otro,
